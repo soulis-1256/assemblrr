@@ -348,4 +348,10 @@ assert_eq "1" "$hl_rc" "health exits 1 when Docker WSL integration is off"
 assert_eq "" "$(cat "$hl_out")" "health prints nothing to stdout on Docker failure"
 assert_contains "$(cat "$hl_err")" "WSL Integration" "health prints actionable WSL integration error"
 
+test_suite "backup_app sets umask, ownership, and 0600 inside container"
+backup_fn=$(sed -n '/^backup_app()/,/^}/p' "$REPO_ROOT/bin/cli.sh")
+assert_contains "$backup_fn" 'umask 077 && tar' "backup_app applies umask 077 inside the alpine container"
+assert_contains "$backup_fn" 'chown "$2:$3" "/backup/$1"' "backup_app chowns archive to host user inside container"
+assert_contains "$backup_fn" 'chmod 600 "/backup/$1"' "backup_app sets 0600 inside container before host mv"
+
 test_summary
