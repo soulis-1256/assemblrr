@@ -436,6 +436,7 @@ backup_app() {
     host_uid=$(id -u)
     host_gid=$(id -g)
     tmp_base=$(basename "$tmp_file")
+    # shellcheck disable=SC2016
     if ! wait_while "Creating backup archive" run_docker run --rm \
         -v "$INSTALL_DIR:/source:ro" \
         -v "$(dirname "$tmp_file"):/backup" \
