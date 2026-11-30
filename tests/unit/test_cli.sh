@@ -303,4 +303,49 @@ assert_contains "$pty_live" "HAS_SHOW_CURSOR=True" "PTY restores cursor on exit"
 assert_contains "$pty_live" "HAS_CLEAR_PANEL=True" "PTY clears temporary live panel"
 assert_contains "$pty_live" "HAS_READY=True" "PTY prints final ready message"
 
+test_suite "status and health fail fast when Docker / WSL integration is unavailable"
+cli_home="$tmp/cli-docker-home"
+cli_inst="$tmp/cli-docker-inst"
+cli_bin="$tmp/cli-docker-bin"
+cli_calls="$tmp/cli-docker-calls"
+mkdir -p "$cli_home" "$cli_inst/compose" "$cli_bin"
+cat >"$cli_inst/.assemblrr-config" <<EOF
+INSTALL_DIRECTORY="$cli_inst"
+MEDIA_DIRECTORY="$tmp/cli-docker-media"
+MEDIA_SERVICE="jellyfin"
+VPN_ENABLED="n"
+EOF
+: >"$cli_inst/compose/base.yaml"
+: >"$cli_inst/compose/direct-access.yaml"
+cp "$REPO_ROOT/branding.conf" "$cli_inst/branding.conf"
+
+cat >"$cli_bin/docker" <<EOF
+#!/bin/bash
+printf '%s\n' "\$*" >> "$cli_calls"
+echo "ERROR: Error response from daemon: The command 'docker' could not be found in this WSL 2 distro." >&2
+exit 1
+EOF
+chmod +x "$cli_bin/docker"
+
+: >"$cli_calls"
+st_out="$tmp/cli-st-out"
+st_err="$tmp/cli-st-err"
+st_rc=0
+HOME="$cli_home" ASSEMBLRR_DIR="$cli_inst" WSL_DISTRO_NAME="archlinux" PATH="$cli_bin:$PATH" \
+    bash "$REPO_ROOT/bin/cli.sh" status >"$st_out" 2>"$st_err" || st_rc=$?
+assert_eq "1" "$st_rc" "status exits 1 when Docker WSL integration is off"
+assert_eq "" "$(cat "$st_out")" "status prints no fake dashboard on Docker failure"
+assert_contains "$(cat "$st_err")" "WSL Integration" "status prints actionable WSL integration error"
+assert_eq "1" "$(grep -c '^compose ' "$cli_calls")" "status invokes compose ps only once"
+
+: >"$cli_calls"
+hl_out="$tmp/cli-hl-out"
+hl_err="$tmp/cli-hl-err"
+hl_rc=0
+HOME="$cli_home" ASSEMBLRR_DIR="$cli_inst" WSL_DISTRO_NAME="archlinux" PATH="$cli_bin:$PATH" \
+    bash "$REPO_ROOT/bin/cli.sh" health >"$hl_out" 2>"$hl_err" || hl_rc=$?
+assert_eq "1" "$hl_rc" "health exits 1 when Docker WSL integration is off"
+assert_eq "" "$(cat "$hl_out")" "health prints nothing to stdout on Docker failure"
+assert_contains "$(cat "$hl_err")" "WSL Integration" "health prints actionable WSL integration error"
+
 test_summary

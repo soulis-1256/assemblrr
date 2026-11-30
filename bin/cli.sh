@@ -211,7 +211,7 @@ wait_for_services() {
         waiting=()
 
         local rows_raw svc label token is_ready detail
-        rows_raw=$(_status_compose_rows)
+        rows_raw=$(_status_compose_rows 2>/dev/null || true)
 
         if [ "$use_live" -eq 1 ]; then
             local snapshot
@@ -763,7 +763,7 @@ stop_app() {
 }
 
 _status_compose_rows() {
-    "${DC[@]}" ps -a --format '{{.Service}}\t{{.State}}\t{{.Health}}' 2>/dev/null || true
+    "${DC[@]}" ps -a --format '{{.Service}}\t{{.State}}\t{{.Health}}'
 }
 
 _status_normalize() {
@@ -827,7 +827,7 @@ check_status() {
     fi
 
     local rows_raw
-    rows_raw=$(_status_compose_rows)
+    rows_raw=$(_status_compose_rows) || return 1
 
     declare -A st_state=()
     declare -A st_health=()
@@ -1173,10 +1173,11 @@ show_logs() {
 }
 
 check_health() {
+    local rows_raw svc state health token label port path kind seen="" unhealthy=0
+    rows_raw=$(_status_compose_rows) || return 1
+
     echo "${APP_DISPLAY_NAME:-assemblrr} Health Check:"
     echo
-    local rows_raw svc state health token label port path kind seen="" unhealthy=0
-    rows_raw=$(_status_compose_rows)
 
     declare -A st_state=() st_health=()
     while IFS=$'\t' read -r svc state health; do

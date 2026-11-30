@@ -178,7 +178,11 @@ check_dependencies() {
         fi
     fi
 
-    if ! verify_docker; then
+    local docker_vrc=0
+    verify_docker || docker_vrc=$?
+    if [ "$docker_vrc" -eq 2 ]; then
+        log_error "${DOCKER_VERIFY_ERROR:-$(_docker_wsl_integration_hint)}"
+    elif [ "$docker_vrc" -ne 0 ]; then
         if ! command -v docker &>/dev/null || ! docker compose version &>/dev/null; then
             log_warning "Docker/Docker Compose not found!"
             if grep -qi microsoft /proc/version 2>/dev/null; then

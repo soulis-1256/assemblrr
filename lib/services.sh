@@ -403,7 +403,7 @@ _services_term_size() {
 
 _services_compose_rows() {
     if type _status_compose_rows >/dev/null 2>&1; then
-        _status_compose_rows
+        _status_compose_rows 2>/dev/null || true
     elif [ -n "${COMPOSE_ARGS+set}" ] && [ "${#COMPOSE_ARGS[@]}" -gt 0 ] && type run_docker >/dev/null 2>&1; then
         run_docker compose "${COMPOSE_ARGS[@]}" ps -a --format '{{.Service}}\t{{.State}}\t{{.Health}}' 2>/dev/null || true
     fi
