@@ -36,7 +36,7 @@ services:
           "CMD-SHELL",
           "wget -qO /dev/null http://127.0.0.1:9999/v1/healthcheck || exit 1",
         ]
-      interval: 10s
+      interval: 30s
       timeout: 5s
       retries: 3
       start_period: 10s
@@ -57,7 +57,7 @@ services:
       - "deunhealth.restart.on.unhealthy=true"
     healthcheck:
       test: ["CMD-SHELL", "wget -qO /dev/null http://127.0.0.1:9999/v1/healthcheck || exit 1"]
-      interval: 5s
+      interval: 30s
       timeout: 3s
       retries: 2
       start_period: 10s
@@ -95,9 +95,10 @@ services:
       - CONFIG_DIR=/config
       - RADARR_URL=http://radarr:7878
       - SONARR_URL=http://sonarr:8989
-      # Reach qB via Gluetun's published port on the Docker network — do not
+      # Reach qB & Gluetun control API via Gluetun on the Docker network — do not
       # share Gluetun's netns (apk / DNS / package installs must not go out the VPN).
       - QBIT_HOST=gluetun:8081
+      - GLUETUN_CONTROL_URL=http://gluetun:8000
     volumes:
       - ${INSTALL_DIRECTORY}/scripts/vpn-watchdog.sh:/scripts/vpn-watchdog.sh:ro
       - ${INSTALL_DIRECTORY}/config:/config:ro

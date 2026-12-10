@@ -8,14 +8,16 @@ services:
     shm_size: "1gb"
     tmpfs:
       - /tmp:exec,mode=1777,size=1G
+    # Probe FastAPI /docs (sub-ms HTTP 200) instead of /health — Byparr's /health
+    # spawns a full headless Firefox (Camoufox) browser and fetches google.com on every hit.
     healthcheck:
       test:
         [
           "CMD-SHELL",
-          "curl -sf http://127.0.0.1:8191/health >/dev/null || python3 -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8191/health', timeout=5)\"",
+          "curl -sf http://127.0.0.1:8191/docs >/dev/null || python3 -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8191/docs', timeout=5)\"",
         ]
-      interval: 30s
-      timeout: 10s
+      interval: 60s
+      timeout: 5s
       retries: 3
       start_period: 30s
       start_interval: 2s

@@ -71,4 +71,30 @@ _clean_out=$(watchdog_find_corrupted_trackers "$_corrupt_tr")
 assert_contains "$_clean_out" "udp://192.0.2.1:6969/announce" "emits cleaned tracker URL when not present yet"
 assert_not_contains "$_clean_out" "198.51.100.1" "skips corrupted URL when clean counterpart already exists"
 
+test_suite "watchdog_should_recover_qbit handles stranded netns races safely"
+assert_success "recovers exited(128) qBit when Gluetun is healthy" \
+    watchdog_should_recover_qbit "running" "healthy" "exited" "128" "cannot join network namespace of a non running container: container gluetun is exited" 1000 0 60
+assert_success "recovers exited(128) qBit even if Docker cleared Error string" \
+    watchdog_should_recover_qbit "running" "healthy" "exited" "128" "" 1000 0 60
+assert_success "recovers created qBit with netns error" \
+    watchdog_should_recover_qbit "running" "healthy" "created" "0" "cannot join network namespace of a non running container" 1000 0 60
+assert_failure "does NOT restart cleanly stopped qBit (exit 0)" \
+    watchdog_should_recover_qbit "running" "healthy" "exited" "0" "" 1000 0 60
+assert_failure "does NOT restart SIGTERM stopped qBit (exit 143)" \
+    watchdog_should_recover_qbit "running" "healthy" "exited" "143" "" 1000 0 60
+assert_failure "waits while Gluetun is still starting" \
+    watchdog_should_recover_qbit "running" "starting" "exited" "128" "" 1000 0 60
+assert_failure "does NOT act while Gluetun is exited" \
+    watchdog_should_recover_qbit "exited" "" "exited" "128" "" 1000 0 60
+assert_failure "does NOT act while qBit is already running" \
+    watchdog_should_recover_qbit "running" "healthy" "running" "0" "" 1000 0 60
+assert_failure "cooldown prevents qBit start storm" \
+    watchdog_should_recover_qbit "running" "healthy" "exited" "128" "" 1030 1000 60
+assert_success "cooldown elapsed allows qBit recovery again" \
+    watchdog_should_recover_qbit "running" "healthy" "exited" "128" "" 1061 1000 60
+
+# shellcheck disable=SC2016
+assert_contains "$_wd_src" 'GLUETUN_CONTROL_URL="${GLUETUN_CONTROL_URL:-http://gluetun:8000}"' "defaults GLUETUN_CONTROL_URL to gluetun service host"
+assert_contains "$_wd_src" 'watchdog_restart_gluetun_and_reattach_qbit' "re-attaches qBit after Gluetun restart"
+
 test_summary

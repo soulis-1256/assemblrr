@@ -16,7 +16,7 @@ services:
       - 8096:8096
     healthcheck:
       test: ["CMD", "curl", "-sf", "http://127.0.0.1:8096/health"]
-      interval: 10s
+      interval: 30s
       timeout: 5s
       retries: 3
       start_period: 30s
@@ -42,7 +42,7 @@ services:
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "curl", "-sf", "http://127.0.0.1:8081"]
-      interval: 5s
+      interval: 30s
       timeout: 3s
       retries: 3
       start_period: 20s
@@ -66,7 +66,7 @@ services:
       - 8989:8989
     healthcheck:
       test: ["CMD", "curl", "-sf", "http://127.0.0.1:8989/ping"]
-      interval: 10s
+      interval: 30s
       timeout: 5s
       retries: 3
       start_period: 60s
@@ -94,7 +94,7 @@ services:
       - 7878:7878
     healthcheck:
       test: ["CMD", "curl", "-sf", "http://127.0.0.1:7878/ping"]
-      interval: 10s
+      interval: 30s
       timeout: 5s
       retries: 3
       start_period: 60s
@@ -119,7 +119,7 @@ services:
       - 9696:9696
     healthcheck:
       test: ["CMD", "curl", "-sf", "http://127.0.0.1:9696/ping"]
-      interval: 10s
+      interval: 30s
       timeout: 5s
       retries: 3
       start_period: 60s
@@ -143,7 +143,7 @@ services:
       - "5055"
     healthcheck:
       test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://127.0.0.1:5055/api/v1/settings/public"]
-      interval: 10s
+      interval: 30s
       timeout: 5s
       retries: 5
       start_period: 60s
@@ -188,7 +188,7 @@ services:
           "-c",
           "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5055/_assemblrr/ready', timeout=5)",
         ]
-      interval: 10s
+      interval: 30s
       timeout: 5s
       retries: 3
       start_period: 30s
@@ -261,7 +261,7 @@ services:
       - 6767:6767
     healthcheck:
       test: ["CMD", "curl", "-sf", "http://127.0.0.1:6767/api/system/ping"]
-      interval: 10s
+      interval: 30s
       timeout: 5s
       retries: 3
       start_period: 30s

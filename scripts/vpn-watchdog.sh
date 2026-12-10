@@ -10,11 +10,14 @@ set -euo pipefail
 QBIT_HOST="${QBIT_HOST:-127.0.0.1:8081}"
 AUTH_USERNAME_FILE="${AUTH_USERNAME_FILE:-/run/secrets/auth_username.txt}"
 AUTH_PASSWORD_FILE="${AUTH_PASSWORD_FILE:-/run/secrets/auth_password.txt}"
-GLUETUN_CONTROL_URL="${GLUETUN_CONTROL_URL:-http://127.0.0.1:8000}"
+GLUETUN_CONTROL_URL="${GLUETUN_CONTROL_URL:-http://gluetun:8000}"
+GLUETUN_CONTAINER="${GLUETUN_CONTAINER:-gluetun}"
+QBIT_CONTAINER="${QBIT_CONTAINER:-qbittorrent}"
 
 WATCHDOG_INTERVAL="${WATCHDOG_INTERVAL:-30}"
 HEARTBEAT_INTERVAL="${HEARTBEAT_INTERVAL:-3600}"
 WATCHDOG_COOLDOWN_SEC="${WATCHDOG_COOLDOWN_SEC:-300}"
+WATCHDOG_QBIT_START_COOLDOWN_SEC="${WATCHDOG_QBIT_START_COOLDOWN_SEC:-60}"
 WATCHDOG_STALLED_GRAB_SEC="${WATCHDOG_STALLED_GRAB_SEC:-180}"
 WATCHDOG_STATE_DIR="${WATCHDOG_STATE_DIR:-/tmp}"
 CONFIG_DIR="${CONFIG_DIR:-/config}"
@@ -91,6 +94,98 @@ watchdog_should_restart_vpn() {
         return 1
     fi
     return 0
+}
+
+# Pure helper: return 0 when qBittorrent is stranded by a Gluetun netns boot/restart
+# race (ExitCode 128 or netns error) while Gluetun is running & healthy. Never restarts
+# a cleanly stopped container (exit 0/143 with no netns error).
+# Args: <gluetun_status> <gluetun_health> <qbit_status> <qbit_exit> <qbit_err> <now> <last_start> <cooldown>
+watchdog_should_recover_qbit() {
+    local g_status="${1:-}"
+    local g_health="${2:-}"
+    local q_status="${3:-}"
+    local q_exit="${4:-}"
+    local q_err="${5:-}"
+    local now="${6:-0}"
+    local last_start="${7:-0}"
+    local cooldown="${8:-60}"
+
+    [ "$g_status" = "running" ] || return 1
+    if [ -n "$g_health" ] && [ "$g_health" != "healthy" ]; then
+        return 1
+    fi
+
+    case "$q_status" in
+        exited|created|dead) ;;
+        *) return 1 ;;
+    esac
+
+    local netns_failure=0
+    if [ "$q_exit" = "128" ]; then
+        netns_failure=1
+    elif printf '%s' "$q_err" | grep -qiE 'network namespace|non running container|joining network|gluetun'; then
+        netns_failure=1
+    fi
+    [ "$netns_failure" -eq 1 ] || return 1
+
+    if [ "$last_start" -gt 0 ] && [ "$((now - last_start))" -lt "$cooldown" ]; then
+        return 1
+    fi
+    return 0
+}
+
+# Recover qBittorrent if Docker stranded it in Exited(128) on boot/restart before Gluetun came up.
+watchdog_recover_stranded_qbit() {
+    command -v docker >/dev/null 2>&1 || return 1
+
+    local g_info q_info g_status="" g_health="" q_status="" q_exit="" q_err="" now last_start
+    g_info=$(docker inspect -f '{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{end}}' "$GLUETUN_CONTAINER" 2>/dev/null || true)
+    q_info=$(docker inspect -f '{{.State.Status}}|{{.State.ExitCode}}|{{.State.Error}}' "$QBIT_CONTAINER" 2>/dev/null || true)
+    [ -n "$g_info" ] && [ -n "$q_info" ] || return 1
+
+    IFS='|' read -r g_status g_health <<< "$g_info"
+    IFS='|' read -r q_status q_exit q_err <<< "$q_info"
+
+    now=$(date +%s)
+    last_start=0
+    if [ -f "${WATCHDOG_STATE_DIR%/}/qbit_watchdog_last_qbit_start" ]; then
+        last_start=$(cat "${WATCHDOG_STATE_DIR%/}/qbit_watchdog_last_qbit_start" 2>/dev/null || echo 0)
+        [[ "$last_start" =~ ^[0-9]+$ ]] || last_start=0
+    fi
+
+    if ! watchdog_should_recover_qbit "$g_status" "$g_health" "$q_status" "$q_exit" "$q_err" "$now" "$last_start" "$WATCHDOG_QBIT_START_COOLDOWN_SEC"; then
+        return 1
+    fi
+
+    log_watchdog ACTION "qBittorrent is stranded (${q_status}, exit=${q_exit}${q_err:+: ${q_err}}) while Gluetun is healthy; starting ${QBIT_CONTAINER}..."
+    echo "$now" > "${WATCHDOG_STATE_DIR%/}/qbit_watchdog_last_qbit_start"
+    rm -f "${COOKIE_JAR:-}"
+    if docker start "$QBIT_CONTAINER" >/dev/null 2>&1; then
+        log_watchdog INFO "Started ${QBIT_CONTAINER}; will verify API on next tick."
+        return 0
+    fi
+    log_watchdog ERROR "Failed to start ${QBIT_CONTAINER} via Docker."
+    return 1
+}
+
+# Restart Gluetun and re-attach qBittorrent once Gluetun's recreated netns is ready.
+watchdog_restart_gluetun_and_reattach_qbit() {
+    docker restart "$GLUETUN_CONTAINER"
+    local waited=0 g_info g_status="" g_health=""
+    while [ "$waited" -lt 60 ]; do
+        g_info=$(docker inspect -f '{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{end}}' "$GLUETUN_CONTAINER" 2>/dev/null || true)
+        IFS='|' read -r g_status g_health <<< "$g_info"
+        if [ "$g_status" = "running" ] && { [ -z "$g_health" ] || [ "$g_health" = "healthy" ]; }; then
+            break
+        fi
+        sleep 2
+        waited=$((waited + 2))
+    done
+    rm -f "${COOKIE_JAR:-}"
+    if [ "$g_status" = "running" ]; then
+        log_watchdog ACTION "Re-attaching ${QBIT_CONTAINER} to refreshed ${GLUETUN_CONTAINER} network namespace..."
+        docker restart "$QBIT_CONTAINER" >/dev/null 2>&1 || docker start "$QBIT_CONTAINER" >/dev/null 2>&1 || true
+    fi
 }
 
 # Pure helper: find tracker URLs corrupted by invisible zero-width Unicode chars
@@ -280,6 +375,10 @@ watchdog_main() {
 
     if ! watchdog_cookie_has_sid "$COOKIE_JAR"; then
         if ! login_qbit; then
+            if watchdog_recover_stranded_qbit; then
+                echo "qbit_recovering" > "${WATCHDOG_STATE_DIR%/}/qbit_watchdog_last_status"
+                exit 0
+            fi
             log_watchdog ERROR "Failed to authenticate to qBittorrent API."
             echo "auth_failed" > "${WATCHDOG_STATE_DIR%/}/qbit_watchdog_last_status"
             exit 1
@@ -292,6 +391,10 @@ watchdog_main() {
     if [ "$torrents_http" = "403" ] || [ "$torrents_http" = "401" ] || \
        [ -z "$torrents" ] || ! printf '%s' "$torrents" | jq -e 'type == "array"' >/dev/null 2>&1; then
         if ! login_qbit; then
+            if watchdog_recover_stranded_qbit; then
+                echo "qbit_recovering" > "${WATCHDOG_STATE_DIR%/}/qbit_watchdog_last_status"
+                exit 0
+            fi
             log_watchdog ERROR "Failed to authenticate to qBittorrent API."
             echo "auth_failed" > "${WATCHDOG_STATE_DIR%/}/qbit_watchdog_last_status"
             exit 1
@@ -384,7 +487,7 @@ watchdog_main() {
                 log_watchdog ACTION "Triggering Gluetun restart to fetch a new VPN IP..."
                 echo "routing_failed" > "${WATCHDOG_STATE_DIR%/}/qbit_watchdog_last_status"
                 echo "$current_time" > "${WATCHDOG_STATE_DIR%/}/qbit_watchdog_last_restart"
-                docker restart gluetun
+                watchdog_restart_gluetun_and_reattach_qbit
                 exit 1
             fi
         fi

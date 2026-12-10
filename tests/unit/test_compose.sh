@@ -120,8 +120,17 @@ assert_true "cli uses compose_up_stack" "grep -q 'compose_up_stack' \"$REPO_ROOT
 assert_not_contains "$(sed -n '/compose_up_stack/,/exit 1/p' "$REPO_ROOT/bin/setup.sh")" \
     "run_docker compose" "setup no longer streams compose up"
 
-test_suite "healthcheck fast-start intervals"
+test_suite "healthcheck fast-start and steady-state intervals"
 assert_contains "$(grep start_interval "$REPO_ROOT/compose/base.yaml")" "start_interval: 2s" "base.yaml has fast healthcheck start_interval"
 assert_contains "$(grep start_interval "$REPO_ROOT/compose/vpn.yaml")" "start_interval: 2s" "vpn.yaml has fast healthcheck start_interval"
+assert_not_contains "$(grep -E '^\s+interval:' "$REPO_ROOT/compose/base.yaml")" "interval: 5s" "base.yaml has no 5s steady-state healthcheck"
+assert_not_contains "$(grep -E '^\s+interval:' "$REPO_ROOT/compose/base.yaml")" "interval: 10s" "base.yaml has no 10s steady-state healthcheck"
+assert_not_contains "$(grep -E '^\s+interval:' "$REPO_ROOT/compose/vpn.yaml")" "interval: 5s" "vpn.yaml has no 5s steady-state healthcheck"
+assert_not_contains "$(grep -E '^\s+interval:' "$REPO_ROOT/compose/vpn.yaml")" "interval: 10s" "vpn.yaml has no 10s steady-state healthcheck"
+
+test_suite "byparr healthcheck uses lightweight /docs instead of browser-spawning /health"
+_byparr_yaml=$(cat "$REPO_ROOT/compose/byparr.yaml")
+assert_contains "$_byparr_yaml" "http://127.0.0.1:8191/docs" "byparr probes /docs"
+assert_not_contains "$_byparr_yaml" "http://127.0.0.1:8191/health" "byparr does not probe /health (spawns Firefox)"
 
 test_summary
