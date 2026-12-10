@@ -211,7 +211,7 @@ wait_for_services() {
         waiting=()
 
         local rows_raw svc label token is_ready detail
-        rows_raw=$(_status_compose_rows)
+        rows_raw=$(_status_compose_rows 2>/dev/null || true)
 
         if [ "$use_live" -eq 1 ]; then
             local snapshot
@@ -432,16 +432,21 @@ backup_app() {
     "${DC[@]}" stop >/dev/null 2>&1 || log_warning "Some services were not running cleanly before backup"
 
     echo -e "\nBacking up ${APP_DISPLAY_NAME:-assemblrr} to $destination..."
-    if ! (umask 077 && wait_while "Creating backup archive" run_docker run --rm \
+    local host_uid host_gid tmp_base
+    host_uid=$(id -u)
+    host_gid=$(id -g)
+    tmp_base=$(basename "$tmp_file")
+    # shellcheck disable=SC2016
+    if ! wait_while "Creating backup archive" run_docker run --rm \
         -v "$INSTALL_DIR:/source:ro" \
         -v "$(dirname "$tmp_file"):/backup" \
         "${UTILITY_ALPINE_IMAGE:-alpine:3.24.4}" \
-        tar --exclude='./transcoding-temp' --exclude='./config/jellyfin/cache' --exclude='ipc-socket' \
-        -czf "/backup/$(basename "$tmp_file")" -C /source .); then
-        rm -f "$tmp_file"
+        sh -c 'umask 077 && tar --exclude="./transcoding-temp" --exclude="./config/jellyfin/cache" --exclude="ipc-socket" -czf "/backup/$1" -C /source . && chown "$2:$3" "/backup/$1" && chmod 600 "/backup/$1"' \
+        _ "$tmp_base" "$host_uid" "$host_gid"; then
+        rm -f "$tmp_file" 2>/dev/null || true
         log_error "Failed to create backup archive"
     fi
-    chmod 600 "$tmp_file"
+    chmod 600 "$tmp_file" 2>/dev/null || true
     mv "$tmp_file" "$backup_file"
 
     echo -e "\nStarting ${APP_DISPLAY_NAME:-assemblrr} services..."
@@ -763,7 +768,7 @@ stop_app() {
 }
 
 _status_compose_rows() {
-    "${DC[@]}" ps -a --format '{{.Service}}\t{{.State}}\t{{.Health}}' 2>/dev/null || true
+    "${DC[@]}" ps -a --format '{{.Service}}\t{{.State}}\t{{.Health}}'
 }
 
 _status_normalize() {
@@ -827,7 +832,7 @@ check_status() {
     fi
 
     local rows_raw
-    rows_raw=$(_status_compose_rows)
+    rows_raw=$(_status_compose_rows) || return 1
 
     declare -A st_state=()
     declare -A st_health=()
@@ -1173,10 +1178,11 @@ show_logs() {
 }
 
 check_health() {
+    local rows_raw svc state health token label port path kind seen="" unhealthy=0
+    rows_raw=$(_status_compose_rows) || return 1
+
     echo "${APP_DISPLAY_NAME:-assemblrr} Health Check:"
     echo
-    local rows_raw svc state health token label port path kind seen="" unhealthy=0
-    rows_raw=$(_status_compose_rows)
 
     declare -A st_state=() st_health=()
     while IFS=$'\t' read -r svc state health; do

@@ -406,4 +406,182 @@ assert_contains "$pty_esc" "ESC_PROMPT=RESULT:2:1:" "PTY bare Esc cancels read_p
 assert_contains "$pty_esc" "ARROW_PROMPT=RESULT:0:0:hello" "PTY arrow keys do not false-cancel read_prompt"
 assert_contains "$pty_esc" "ESC_MASKED=RESULT:2:1:" "PTY bare Esc cancels read_masked with rc=2"
 
+test_suite "WSL2 Docker integration detection"
+wsl_err=$'ERROR: Error response from daemon: The command '\''docker'\'' could not be found in this WSL 2 distro.\nWe recommend to activate the WSL integration in Docker Desktop settings.'
+assert_success "detects Docker Desktop 4.99+ WSL2 error" _is_wsl_integration_disabled "$wsl_err"
+assert_success "detects WSL1 shim error" _is_wsl_integration_disabled "The command 'docker' could not be found in this WSL 1 distro."
+assert_failure "ignores named-pipe offline error" _is_wsl_integration_disabled "failed to connect to the docker API at npipe:////./pipe/dockerDesktopLinuxEngine"
+assert_failure "ignores linux socket error" _is_wsl_integration_disabled "Cannot connect to the Docker daemon at unix:///var/run/docker.sock"
+
+hint_named=$(WSL_DISTRO_NAME="archlinux" _docker_wsl_integration_hint)
+assert_contains "$hint_named" "archlinux" "hint names active WSL distro"
+assert_contains "$hint_named" "WSL Integration" "hint points to WSL Integration setting"
+hint_generic=$(env -u WSL_DISTRO_NAME bash -s -- "$REPO_ROOT" <<'EOF'
+source "$1/lib/core.sh"
+_docker_wsl_integration_hint
+EOF
+)
+assert_contains "$hint_generic" "WSL Integration" "generic hint works without WSL_DISTRO_NAME"
+
+test_suite "verify_docker fails fast when WSL integration is disabled"
+vd_marker="$tmp/vd-launched"
+rm -f "$vd_marker"
+vd_rc=0
+vd_out=$(bash -s -- "$REPO_ROOT" "$vd_marker" <<'EOF' 2>&1
+source "$1/lib/core.sh"
+export WSL_DISTRO_NAME=archlinux
+_marker="$2"
+_is_wsl_env() { return 0; }
+_can_launch_docker_desktop() { return 0; }
+_launch_docker_desktop() { touch "$_marker"; return 0; }
+docker() {
+    echo "ERROR: Error response from daemon: The command 'docker' could not be found in this WSL 2 distro." >&2
+    echo "We recommend to activate the WSL integration in Docker Desktop settings." >&2
+    return 1
+}
+verify_docker
+rc=$?
+printf 'ERR=%s\n' "$DOCKER_VERIFY_ERROR" >&2
+exit "$rc"
+EOF
+) || vd_rc=$?
+assert_eq "2" "$vd_rc" "returns exit code 2 when WSL integration is off"
+assert_false "does not launch Docker Desktop when daemon already answered" "[ -f \"$vd_marker\" ]"
+assert_contains "$vd_out" "archlinux" "populates DOCKER_VERIFY_ERROR with distro name"
+
+test_suite "verify_docker fails fast after cold-start if WSL integration is off"
+vd_count="$tmp/vd-cold-count"
+vd_cold_launched="$tmp/vd-cold-launched"
+echo 0 > "$vd_count"
+rm -f "$vd_cold_launched"
+vd_rc=0
+vd_out=$(bash -s -- "$REPO_ROOT" "$vd_count" "$vd_cold_launched" <<'EOF' 2>&1
+source "$1/lib/core.sh"
+export WSL_DISTRO_NAME=archlinux
+export DOCKER_VERIFY_TIMEOUT=30
+export DOCKER_VERIFY_POLL_INTERVAL=0
+export DOCKER_WSL_DISABLED_RETRIES=2
+_count_file="$2"
+_launch_file="$3"
+_is_wsl_env() { return 0; }
+_can_launch_docker_desktop() { return 0; }
+_launch_docker_desktop() { touch "$_launch_file"; return 0; }
+docker() {
+    local n
+    n=$(cat "$_count_file")
+    n=$((n + 1))
+    echo "$n" > "$_count_file"
+    if [ "$n" -le 2 ]; then
+        echo 'failed to connect to the docker API at npipe:////./pipe/dockerDesktopLinuxEngine' >&2
+        return 1
+    fi
+    echo "ERROR: Error response from daemon: The command 'docker' could not be found in this WSL 2 distro." >&2
+    return 1
+}
+verify_docker
+rc=$?
+printf 'ERR=%s\n' "$DOCKER_VERIFY_ERROR" >&2
+exit "$rc"
+EOF
+) || vd_rc=$?
+assert_eq "2" "$vd_rc" "cold-start detects disabled WSL integration and exits 2"
+assert_true "launches Docker Desktop once during cold start" "[ -f \"$vd_cold_launched\" ]"
+assert_eq "4" "$(cat "$vd_count")" "stops immediately after 2 consecutive WSL-disabled responses"
+assert_contains "$vd_out" "WSL Integration" "reports WSL integration fix"
+
+test_suite "verify_docker tolerates brief startup race and keeps stdout clean"
+vd_race_count="$tmp/vd-race-count"
+echo 0 > "$vd_race_count"
+vd_stdout="$tmp/vd-race-stdout"
+vd_stderr="$tmp/vd-race-stderr"
+vd_rc=0
+bash -s -- "$REPO_ROOT" "$vd_race_count" <<'EOF' >"$vd_stdout" 2>"$vd_stderr" || vd_rc=$?
+source "$1/lib/core.sh"
+export DOCKER_VERIFY_TIMEOUT=10
+export DOCKER_VERIFY_POLL_INTERVAL=0
+export DOCKER_WSL_DISABLED_RETRIES=2
+_count_file="$2"
+_is_wsl_env() { return 0; }
+_can_launch_docker_desktop() { return 0; }
+_launch_docker_desktop() { return 0; }
+docker() {
+    local n
+    n=$(cat "$_count_file")
+    n=$((n + 1))
+    echo "$n" > "$_count_file"
+    if [ "$n" -eq 1 ]; then
+        echo 'failed to connect to the docker API at npipe:////./pipe/dockerDesktopLinuxEngine' >&2
+        return 1
+    elif [ "$n" -eq 2 ]; then
+        echo "The command 'docker' could not be found in this WSL 2 distro." >&2
+        return 1
+    fi
+    return 0
+}
+verify_docker
+EOF
+assert_eq "0" "$vd_rc" "succeeds when daemon attaches after 1 transient WSL-disabled hit"
+assert_eq "" "$(cat "$vd_stdout")" "verify_docker writes no status text to stdout"
+assert_contains "$(cat "$vd_stderr")" "started successfully" "verify_docker logs status to stderr"
+
+test_suite "run_docker keeps stdout clean on auto-start and fails fast on WSL off"
+rd_count="$tmp/rd-count"
+echo 0 > "$rd_count"
+rd_stdout="$tmp/rd-stdout"
+rd_stderr="$tmp/rd-stderr"
+rd_rc=0
+bash -s -- "$REPO_ROOT" "$rd_count" <<'EOF' >"$rd_stdout" 2>"$rd_stderr" || rd_rc=$?
+source "$1/lib/core.sh"
+export DOCKER_VERIFY_TIMEOUT=10
+export DOCKER_VERIFY_POLL_INTERVAL=0
+_count_file="$2"
+_is_wsl_env() { return 0; }
+_can_launch_docker_desktop() { return 0; }
+_launch_docker_desktop() { return 0; }
+docker() {
+    local n
+    n=$(cat "$_count_file")
+    n=$((n + 1))
+    echo "$n" > "$_count_file"
+    if [ "$1" = 'info' ]; then
+        [ "$n" -ge 4 ] && return 0
+        echo 'failed to connect to the docker API' >&2
+        return 1
+    fi
+    if [ "$n" -eq 1 ]; then
+        echo 'failed to connect to the docker API' >&2
+        return 1
+    fi
+    printf 'radarr\trunning\thealthy\n'
+    return 0
+}
+run_docker compose ps
+EOF
+assert_eq "0" "$rd_rc" "retries docker command after auto-start"
+assert_eq $'radarr\trunning\thealthy' "$(cat "$rd_stdout")" "stdout contains only docker command output"
+assert_contains "$(cat "$rd_stderr")" "Attempting auto-start" "auto-start notice goes to stderr"
+
+rd_wsl_stdout="$tmp/rd-wsl-stdout"
+rd_wsl_stderr="$tmp/rd-wsl-stderr"
+rd_wsl_rc=0
+bash -s -- "$REPO_ROOT" <<'EOF' >"$rd_wsl_stdout" 2>"$rd_wsl_stderr" || rd_wsl_rc=$?
+source "$1/lib/core.sh"
+export WSL_DISTRO_NAME=archlinux
+_launch_docker_desktop() { echo 'SHOULD_NOT_LAUNCH' >&2; return 0; }
+docker() {
+    echo "ERROR: Error response from daemon: The command 'docker' could not be found in this WSL 2 distro." >&2
+    return 1
+}
+run_docker compose ps
+EOF
+assert_eq "1" "$rd_wsl_rc" "run_docker exits 1 when WSL integration is disabled"
+assert_eq "" "$(cat "$rd_wsl_stdout")" "run_docker emits nothing to stdout on WSL failure"
+assert_contains "$(cat "$rd_wsl_stderr")" "WSL Integration" "run_docker reports WSL integration hint"
+assert_not_contains "$(cat "$rd_wsl_stderr")" "Attempting auto-start" "run_docker does not claim auto-start when daemon is already up"
+assert_not_contains "$(cat "$rd_wsl_stderr")" "SHOULD_NOT_LAUNCH" "run_docker does not spawn Docker Desktop when WSL integration is off"
+
+test_suite "setup.sh propagates verify_docker WSL-integration exit code"
+assert_contains "$(sed -n '/verify_docker || docker_vrc/,/snap/p' "$REPO_ROOT/bin/setup.sh")" \
+    '_docker_wsl_integration_hint' "setup.sh surfaces WSL integration hint on verify_docker exit 2"
+
 test_summary
