@@ -2,21 +2,23 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use assemblrr_protocol::{
-    SetupAnswers, SetupSchemaResponse, VerifyStepResponse, WsEvent,
-};
+use assemblrr_protocol::{SetupAnswers, SetupSchemaResponse, VerifyStepResponse, WsEvent};
 
 use crate::compose::{
     ensure_config_directories, ensure_media_directories, materialize_compose_files,
 };
 use crate::config::{
-    set_dir_mode_0700, write_private_file, AccountConfig, Config, FeaturesConfig,
-    MediaConfig, PathsConfig, VpnConfig,
+    read_trimmed_file, set_dir_mode_0700, write_private_file, AccountConfig, Config,
+    FeaturesConfig, MediaConfig, PathsConfig, VpnConfig,
 };
 use crate::docker::DockerRunner;
 use crate::error::{CoreError, CoreResult};
 use crate::events::EventBus;
-use crate::services::{ReqwestJellyfinClient, ReqwestRadarrClient, ReqwestSonarrClient};
+use crate::services::{
+    quality_profile_target, read_bazarr_api_key, sync_recyclarr, write_qbit_preconf, RadarrClient,
+    ReqwestBazarrClient, ReqwestJellyfinClient, ReqwestProwlarrClient, ReqwestQbitClient,
+    ReqwestRadarrClient, ReqwestSonarrClient, SonarrClient,
+};
 use crate::setup::validator::validate_answers;
 
 pub async fn verify_step(
@@ -136,12 +138,43 @@ pub fn config_from_answers(
         .or_else(|| existing.map(|c| c.media.quality_tier.clone()))
         .unwrap_or_else(|| "4k".to_string());
 
+    let quality_source = answers
+        .get_str("quality_source")
+        .filter(|s| !s.trim().is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| existing.map(|c| c.media.quality_source.clone()))
+        .unwrap_or_else(|| "bluray".to_string());
+
     let gpu_transcoding = answers
         .get_str("gpu_transcoding")
         .filter(|s| !s.trim().is_empty())
         .map(ToOwned::to_owned)
         .or_else(|| existing.map(|c| c.media.gpu_transcoding.clone()))
         .unwrap_or_else(|| "none".to_string());
+
+    let subtitle_languages = answers
+        .get_str_list("subtitle_languages")
+        .filter(|v| !v.is_empty())
+        .or_else(|| {
+            existing
+                .map(|c| c.media.subtitle_languages.clone())
+                .filter(|v| !v.is_empty())
+        })
+        .unwrap_or_else(|| vec!["en".to_string()]);
+    let subtitle_language = subtitle_languages
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "en".to_string());
+
+    let subtitle_providers = answers
+        .get_str_list("subtitle_providers")
+        .or_else(|| existing.map(|c| c.media.subtitle_providers.clone()))
+        .unwrap_or_default();
+
+    let selected_indexers = answers
+        .get_str_list("selected_indexers")
+        .or_else(|| existing.map(|c| c.media.selected_indexers.clone()))
+        .unwrap_or_default();
 
     let vpn_enabled = answers
         .get_bool("vpn_enabled")
@@ -168,6 +201,21 @@ pub fn config_from_answers(
         .or_else(|| existing.map(|c| c.vpn.wireguard_addresses.clone()))
         .unwrap_or_default();
 
+    let vpn_port_forwarding = answers
+        .get_bool("vpn_port_forwarding")
+        .or_else(|| existing.map(|c| c.vpn.port_forwarding))
+        .unwrap_or(false);
+
+    let byparr_enabled = answers
+        .get_bool("byparr_enabled")
+        .or_else(|| existing.map(|c| c.features.byparr_enabled))
+        .unwrap_or(true);
+
+    let usenet_enabled = answers
+        .get_bool("usenet_enabled")
+        .or_else(|| existing.map(|c| c.features.usenet_enabled))
+        .unwrap_or(false);
+
     let seerr_enabled = answers
         .get_bool("seerr_enabled")
         .or_else(|| existing.map(|c| c.features.seerr_enabled))
@@ -188,26 +236,60 @@ pub fn config_from_answers(
         },
         media: MediaConfig {
             quality_tier,
+            quality_source,
             gpu_transcoding,
-            subtitle_language: existing
-                .map(|c| c.media.subtitle_language.clone())
-                .unwrap_or_else(|| "en".to_string()),
+            subtitle_language,
+            subtitle_languages,
+            subtitle_providers,
+            selected_indexers,
         },
         vpn: VpnConfig {
             enabled: vpn_enabled,
             provider: vpn_provider,
             vpn_type,
             wireguard_addresses,
-            port_forwarding: existing.map(|c| c.vpn.port_forwarding).unwrap_or(false),
+            port_forwarding: vpn_port_forwarding,
         },
         features: FeaturesConfig {
             seerr_enabled,
-            byparr_enabled: existing.map(|c| c.features.byparr_enabled).unwrap_or(false),
-            usenet_enabled: existing.map(|c| c.features.usenet_enabled).unwrap_or(false),
+            byparr_enabled,
+            usenet_enabled,
         },
         endpoints: existing.map(|c| c.endpoints.clone()).unwrap_or_default(),
         tmdb: existing.map(|c| c.tmdb.clone()).unwrap_or_default(),
     })
+}
+
+fn write_secret_preserving_existing(path: &Path, incoming: Option<&str>) -> CoreResult<()> {
+    match incoming.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(val) => write_private_file(path, val),
+        None => {
+            if !path.exists() {
+                write_private_file(path, "")?;
+            }
+            Ok(())
+        }
+    }
+}
+
+async fn wait_arr_api_key(cfg: &Config, service: &str) -> Option<String> {
+    for _ in 0..20 {
+        if let Some(k) = cfg.read_arr_api_key(service) {
+            return Some(k);
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    None
+}
+
+async fn wait_bazarr_api_key(install_dir: &Path) -> Option<String> {
+    for _ in 0..20 {
+        if let Some(k) = read_bazarr_api_key(install_dir) {
+            return Some(k);
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    None
 }
 
 pub async fn apply_setup(
@@ -226,43 +308,76 @@ pub async fn apply_setup(
 
     events.publish(WsEvent::SetupPhase {
         phase: "config".to_string(),
-        message: "Writing typed config.toml and user-only secrets".to_string(),
-        progress_percent: 15,
+        message: "Writing typed config.toml, secrets, and qBittorrent pre-config…".to_string(),
+        progress_percent: 10,
     });
 
     let mut cfg = config_from_answers(answers, existing)?;
-    cfg.installed = false;
+    // Preserve previous installed status during reconfigure so a failed mid-flight apply
+    // never downgrades an already-installed stack back to uninstalled.
+    cfg.installed = existing.map(|c| c.installed).unwrap_or(false);
     fs::create_dir_all(&cfg.paths.install_dir)?;
     let secrets_dir = cfg.secrets_dir();
     fs::create_dir_all(&secrets_dir)?;
     set_dir_mode_0700(&secrets_dir);
 
+    // Snapshot previous credentials & Jellyfin admin API key BEFORE writing new secret files
+    // so reconfiguring credentials updates qBittorrent & Jellyfin cleanly in place.
+    let prev_username = read_trimmed_file(&secrets_dir.join("auth_username.txt"));
+    let prev_password = read_trimmed_file(&secrets_dir.join("auth_password.txt"));
+    let prev_jf_api_key = read_trimmed_file(&secrets_dir.join("jellyfin_api_key.txt"));
+    let prev_creds: Option<(&str, &str)> = match (prev_username.as_deref(), prev_password.as_deref()) {
+        (Some(u), Some(p)) if !u.is_empty() && !p.is_empty() => Some((u, p)),
+        _ => None,
+    };
+
     write_private_file(&secrets_dir.join("auth_username.txt"), &cfg.account.username)?;
-    if let Some(pw) = answers.get_str("auth_password").filter(|p| !p.is_empty()) {
-        write_private_file(&secrets_dir.join("auth_password.txt"), pw)?;
-    }
+    write_secret_preserving_existing(
+        &secrets_dir.join("auth_password.txt"),
+        answers.get_str("auth_password"),
+    )?;
 
     if cfg.vpn.enabled {
-        let wg_key = answers.get_str("wireguard_private_key").unwrap_or("");
-        let ovpn_u = answers.get_str("openvpn_user").unwrap_or("");
-        let ovpn_p = answers.get_str("openvpn_password").unwrap_or("");
-        write_private_file(&secrets_dir.join("wireguard_private_key.txt"), wg_key)?;
-        write_private_file(&secrets_dir.join("openvpn_user.txt"), ovpn_u)?;
-        write_private_file(&secrets_dir.join("openvpn_password.txt"), ovpn_p)?;
+        write_secret_preserving_existing(
+            &secrets_dir.join("wireguard_private_key.txt"),
+            answers.get_str("wireguard_private_key"),
+        )?;
+        write_secret_preserving_existing(
+            &secrets_dir.join("openvpn_user.txt"),
+            answers.get_str("openvpn_user"),
+        )?;
+        write_secret_preserving_existing(
+            &secrets_dir.join("openvpn_password.txt"),
+            answers.get_str("openvpn_password"),
+        )?;
     }
+
+    let effective_password = answers
+        .get_str("auth_password")
+        .filter(|p| !p.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| read_trimmed_file(&secrets_dir.join("auth_password.txt")))
+        .unwrap_or_default();
 
     ensure_config_directories(&cfg.paths.install_dir)?;
     ensure_media_directories(&cfg.paths.media_dir)?;
+    let _ = write_qbit_preconf(
+        &cfg.paths.install_dir,
+        &cfg.account.username,
+        &effective_password,
+        cfg.vpn.enabled,
+    );
+
     let compose_files = materialize_compose_files(&cfg)?;
     cfg.save(config_path)?;
 
-    let warnings = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
 
     if start_stack {
         events.publish(WsEvent::SetupPhase {
             phase: "containers".to_string(),
             message: "Starting Docker Compose stack (pulling/creating containers)…".to_string(),
-            progress_percent: 25,
+            progress_percent: 18,
         });
 
         for (id, _, _) in crate::docker::expected_services(Some(&cfg)) {
@@ -273,7 +388,7 @@ pub async fn apply_setup(
             });
         }
 
-        // Start Docker Compose while streaming live per-container health every second
+        // Start Docker Compose while streaming live per-container status every second
         let up_fut = docker.compose_up(&cfg.paths.install_dir, &compose_files, &[]);
         tokio::pin!(up_fut);
         let mut ticker = tokio::time::interval(Duration::from_secs(1));
@@ -289,14 +404,14 @@ pub async fn apply_setup(
                 _ = ticker.tick() => {
                     if let Ok(rows) = docker.compose_ps(&cfg.paths.install_dir, &compose_files).await {
                         let st = crate::docker::build_stack_status(Some(&cfg), true, &rows);
-                        let pct = 25 + ((st.ready_count * 35) / st.total_count.max(1)) as u8;
+                        let pct = 18 + ((st.ready_count * 32) / st.total_count.max(1)) as u8;
                         events.publish(WsEvent::SetupPhase {
                             phase: "containers".to_string(),
                             message: format!(
                                 "Starting containers ({}/{} ready)…",
                                 st.ready_count, st.total_count
                             ),
-                            progress_percent: pct.min(60),
+                            progress_percent: pct.min(50),
                         });
                         for svc in &st.services {
                             events.publish(WsEvent::SetupService {
@@ -311,7 +426,7 @@ pub async fn apply_setup(
         }
         up_result?;
 
-        // Wait briefly for core container healthchecks while reporting live status
+        // Wait briefly for core containers to boot
         for attempt in 1..=20 {
             if let Ok(rows) = docker.compose_ps(&cfg.paths.install_dir, &compose_files).await {
                 let st = crate::docker::build_stack_status(Some(&cfg), true, &rows);
@@ -322,63 +437,305 @@ pub async fn apply_setup(
                         detail: svc.detail.clone(),
                     });
                 }
-                let jf_ready = st.services.iter().any(|s| s.id == "jellyfin" && s.ready);
-                let pct = 55 + ((st.ready_count * 15) / st.total_count.max(1)) as u8;
+                let core_up = ["jellyfin", "radarr", "sonarr", "prowlarr", "qbittorrent"]
+                    .iter()
+                    .all(|id| st.services.iter().any(|s| s.id == *id && s.ready));
+                let pct = 50 + ((st.ready_count * 10) / st.total_count.max(1)) as u8;
                 events.publish(WsEvent::SetupPhase {
                     phase: "containers".to_string(),
                     message: format!(
-                        "Containers booting ({}/{} ready)…",
+                        "Waiting for containers ({}/{} ready)…",
                         st.ready_count, st.total_count
                     ),
-                    progress_percent: pct.min(72),
+                    progress_percent: pct.min(60),
                 });
-                if jf_ready && attempt >= 2 {
+                if core_up && attempt >= 2 {
                     break;
                 }
             }
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
 
+        let qbit_host = if cfg.vpn.enabled {
+            "gluetun"
+        } else {
+            "qbittorrent"
+        };
+
+        // -----------------------------------------------------------------
+        // 1. qBittorrent (auth, tun0 kill-switch bind, movies/tv categories)
+        // -----------------------------------------------------------------
         events.publish(WsEvent::SetupPhase {
             phase: "wiring".to_string(),
-            message: "Configuring Jellyfin admin account, libraries, and API key…".to_string(),
-            progress_percent: 78,
+            message: "Configuring qBittorrent (VPN interface, save paths, categories)…".to_string(),
+            progress_percent: 63,
+        });
+        events.publish(WsEvent::SetupService {
+            service: "qbittorrent".to_string(),
+            state: "configuring".to_string(),
+            detail: Some("setting auth, tun0 binding & categories".to_string()),
+        });
+        let qbit = ReqwestQbitClient::new(&cfg.endpoints.qbit_url);
+        match qbit
+            .wire_qbit(
+                &cfg.paths.install_dir,
+                &cfg.account.username,
+                &effective_password,
+                prev_creds,
+                cfg.vpn.enabled,
+                docker,
+            )
+            .await
+        {
+            Ok(()) => {
+                events.publish(WsEvent::SetupService {
+                    service: "qbittorrent".to_string(),
+                    state: "ready".to_string(),
+                    detail: Some(if cfg.vpn.enabled {
+                        "bound to tun0, categories ready".to_string()
+                    } else {
+                        "save paths & categories ready".to_string()
+                    }),
+                });
+            }
+            Err(e) => {
+                warnings.push(format!("qBittorrent wiring warning: {e}"));
+                events.publish(WsEvent::SetupService {
+                    service: "qbittorrent".to_string(),
+                    state: "warning".to_string(),
+                    detail: Some(e.to_string()),
+                });
+            }
+        }
+
+        // -----------------------------------------------------------------
+        // 2. Radarr (root folder, qBit client, hardlinks, naming, auth)
+        // -----------------------------------------------------------------
+        events.publish(WsEvent::SetupPhase {
+            phase: "wiring".to_string(),
+            message: "Wiring Radarr (movies library, qBittorrent, hardlinks, naming)…".to_string(),
+            progress_percent: 69,
+        });
+        let radarr_key = wait_arr_api_key(&cfg, "radarr").await;
+        let radarr_client = radarr_key
+            .as_ref()
+            .map(|k| ReqwestRadarrClient::new(&cfg.endpoints.radarr_url, Some(k.clone())));
+        if let Some(radarr) = &radarr_client {
+            events.publish(WsEvent::SetupService {
+                service: "radarr".to_string(),
+                state: "configuring".to_string(),
+                detail: Some("wiring qBittorrent, root folder & naming".to_string()),
+            });
+            let wire_res = match radarr.wait_ready().await {
+                Ok(()) => {
+                    radarr
+                        .wire_full_service(qbit_host, &cfg.account.username, &effective_password)
+                        .await
+                }
+                Err(e) => Err(e),
+            };
+            match wire_res {
+                Ok(()) => {
+                    events.publish(WsEvent::SetupService {
+                        service: "radarr".to_string(),
+                        state: "ready".to_string(),
+                        detail: Some("qBittorrent, hardlinks & naming configured".to_string()),
+                    });
+                }
+                Err(e) => {
+                    warnings.push(format!("Radarr wiring warning: {e}"));
+                    events.publish(WsEvent::SetupService {
+                        service: "radarr".to_string(),
+                        state: "warning".to_string(),
+                        detail: Some(e.to_string()),
+                    });
+                }
+            }
+        } else {
+            warnings.push("Radarr config.xml API key not found yet".to_string());
+        }
+
+        // -----------------------------------------------------------------
+        // 3. Sonarr (root folder, qBit client, hardlinks, naming, auth)
+        // -----------------------------------------------------------------
+        events.publish(WsEvent::SetupPhase {
+            phase: "wiring".to_string(),
+            message: "Wiring Sonarr (TV library, qBittorrent, hardlinks, naming)…".to_string(),
+            progress_percent: 74,
+        });
+        let sonarr_key = wait_arr_api_key(&cfg, "sonarr").await;
+        let sonarr_client = sonarr_key
+            .as_ref()
+            .map(|k| ReqwestSonarrClient::new(&cfg.endpoints.sonarr_url, Some(k.clone())));
+        if let Some(sonarr) = &sonarr_client {
+            events.publish(WsEvent::SetupService {
+                service: "sonarr".to_string(),
+                state: "configuring".to_string(),
+                detail: Some("wiring qBittorrent, root folder & naming".to_string()),
+            });
+            let wire_res = match sonarr.wait_ready().await {
+                Ok(()) => {
+                    sonarr
+                        .wire_full_service(qbit_host, &cfg.account.username, &effective_password)
+                        .await
+                }
+                Err(e) => Err(e),
+            };
+            match wire_res {
+                Ok(()) => {
+                    events.publish(WsEvent::SetupService {
+                        service: "sonarr".to_string(),
+                        state: "ready".to_string(),
+                        detail: Some("qBittorrent, hardlinks & naming configured".to_string()),
+                    });
+                }
+                Err(e) => {
+                    warnings.push(format!("Sonarr wiring warning: {e}"));
+                    events.publish(WsEvent::SetupService {
+                        service: "sonarr".to_string(),
+                        state: "warning".to_string(),
+                        detail: Some(e.to_string()),
+                    });
+                }
+            }
+        } else {
+            warnings.push("Sonarr config.xml API key not found yet".to_string());
+        }
+
+        // -----------------------------------------------------------------
+        // 4. Prowlarr (Radarr/Sonarr apps, Gluetun + Byparr proxies, indexers)
+        // -----------------------------------------------------------------
+        events.publish(WsEvent::SetupPhase {
+            phase: "wiring".to_string(),
+            message: "Wiring Prowlarr (Radarr/Sonarr sync, VPN/Byparr proxies & indexers)…"
+                .to_string(),
+            progress_percent: 80,
+        });
+        if let Some(prowlarr_key) = wait_arr_api_key(&cfg, "prowlarr").await {
+            events.publish(WsEvent::SetupService {
+                service: "prowlarr".to_string(),
+                state: "configuring".to_string(),
+                detail: Some("syncing Radarr/Sonarr apps & indexers".to_string()),
+            });
+            let prowlarr = ReqwestProwlarrClient::new(&cfg.endpoints.prowlarr_url, prowlarr_key);
+            let mut prowlarr_ok = true;
+            if let Err(e) = prowlarr.wait_ready().await {
+                warnings.push(format!("Prowlarr not ready: {e}"));
+                prowlarr_ok = false;
+            } else {
+                let _ = prowlarr.set_app_profile_min_seeders(0).await;
+                if let Err(e) = prowlarr
+                    .wire_arr_applications(radarr_key.as_deref(), sonarr_key.as_deref())
+                    .await
+                {
+                    warnings.push(format!("Prowlarr app sync warning: {e}"));
+                    prowlarr_ok = false;
+                }
+                if let Err(e) = prowlarr.sync_gluetun_proxy(cfg.vpn.enabled).await {
+                    warnings.push(format!("Prowlarr Gluetun proxy warning: {e}"));
+                }
+                if let Err(e) = prowlarr.sync_byparr_proxy(cfg.features.byparr_enabled).await {
+                    warnings.push(format!("Prowlarr Byparr proxy warning: {e}"));
+                }
+                let mut enabled_idx_count = 0usize;
+                match prowlarr
+                    .sync_selected_indexers(
+                        &cfg.media.selected_indexers,
+                        cfg.features.byparr_enabled,
+                        false,
+                    )
+                    .await
+                {
+                    Ok(res) => {
+                        enabled_idx_count = res.enabled_count;
+                        warnings.extend(res.warnings);
+                    }
+                    Err(e) => {
+                        warnings.push(format!("Prowlarr indexer setup warning: {e}"));
+                        prowlarr_ok = false;
+                    }
+                }
+                let _ = prowlarr
+                    .set_forms_auth(&cfg.account.username, &effective_password)
+                    .await;
+
+                // Allow Prowlarr's ApplicationIndexerSync to push indexers into Radarr/Sonarr
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                if let Some(radarr) = &radarr_client {
+                    let _ = radarr.set_indexer_min_seeders(0).await;
+                }
+                if let Some(sonarr) = &sonarr_client {
+                    let _ = sonarr.set_indexer_min_seeders(0).await;
+                }
+
+                events.publish(WsEvent::SetupService {
+                    service: "prowlarr".to_string(),
+                    state: if prowlarr_ok { "ready" } else { "warning" }.to_string(),
+                    detail: Some(format!(
+                        "{enabled_idx_count} indexer(s) active & synced to Radarr/Sonarr"
+                    )),
+                });
+            }
+            if !prowlarr_ok {
+                events.publish(WsEvent::SetupService {
+                    service: "prowlarr".to_string(),
+                    state: "warning".to_string(),
+                    detail: Some("partial Prowlarr sync — check Stack → Indexers".to_string()),
+                });
+            }
+        } else {
+            warnings.push("Prowlarr config.xml API key not found yet".to_string());
+        }
+
+        // -----------------------------------------------------------------
+        // 5. Jellyfin (wizard, libraries, subtitle pref, API key, GPU transcoding)
+        // -----------------------------------------------------------------
+        events.publish(WsEvent::SetupPhase {
+            phase: "wiring".to_string(),
+            message: "Configuring Jellyfin (account, libraries, subtitles, GPU transcoding)…"
+                .to_string(),
+            progress_percent: 86,
         });
         events.publish(WsEvent::SetupService {
             service: "jellyfin".to_string(),
             state: "configuring".to_string(),
-            detail: Some("completing startup wizard & libraries".to_string()),
+            detail: Some("completing setup, libraries & GPU hardware acceleration".to_string()),
         });
 
-        if let Some(pw) = answers
-            .get_str("auth_password")
-            .filter(|p| !p.is_empty())
-            .map(ToOwned::to_owned)
-            .or_else(|| crate::config::read_trimmed_file(&secrets_dir.join("auth_password.txt")))
-        {
+        let mut jellyfin_api_key: Option<String> = None;
+        if !effective_password.is_empty() {
             let jf = ReqwestJellyfinClient::new(&cfg.endpoints.jellyfin_url);
             let mut last_err: Option<CoreError> = None;
             let mut wired = false;
 
             for attempt in 1..=15 {
-                match jf.wire_initial_setup(&cfg.account.username, &pw).await {
+                match jf
+                    .wire_initial_setup(
+                        &cfg.account.username,
+                        &effective_password,
+                        prev_creds,
+                        prev_jf_api_key.as_deref(),
+                        &cfg.media.subtitle_language,
+                        &cfg.media.gpu_transcoding,
+                        docker,
+                    )
+                    .await
+                {
                     Ok(api_key) => {
                         write_private_file(&secrets_dir.join("jellyfin_api_key.txt"), &api_key)?;
+                        jellyfin_api_key = Some(api_key);
                         events.publish(WsEvent::SetupService {
                             service: "jellyfin".to_string(),
                             state: "ready".to_string(),
-                            detail: Some("Account, Movies/TV libraries & API key ready".to_string()),
-                        });
-                        events.publish(WsEvent::SetupPhase {
-                            phase: "wiring".to_string(),
-                            message: "Jellyfin configured cleanly".to_string(),
-                            progress_percent: 92,
+                            detail: Some(format!(
+                                "Account, libraries, API key & {} GPU ready",
+                                cfg.media.gpu_transcoding
+                            )),
                         });
                         wired = true;
                         break;
                     }
                     Err(CoreError::Unauthorized(msg)) => {
-                        // Fail fast on wrong password against an already-initialized Jellyfin DB
                         events.publish(WsEvent::SetupService {
                             service: "jellyfin".to_string(),
                             state: "error".to_string(),
@@ -417,37 +774,119 @@ pub async fn apply_setup(
             }
         }
 
-        // Wire Radarr & Sonarr root folders so Requests work immediately on a fresh install
-        if let Some(radarr_key) = cfg.read_arr_api_key("radarr") {
+        // -----------------------------------------------------------------
+        // 6. Bazarr (Sonarr/Radarr/Jellyfin links, languages, providers, auth)
+        // -----------------------------------------------------------------
+        events.publish(WsEvent::SetupPhase {
+            phase: "wiring".to_string(),
+            message: "Wiring Bazarr (subtitle languages, providers & Jellyfin sync)…".to_string(),
+            progress_percent: 91,
+        });
+        if let Some(bazarr_key) = wait_bazarr_api_key(&cfg.paths.install_dir).await {
             events.publish(WsEvent::SetupService {
-                service: "radarr".to_string(),
+                service: "bazarr".to_string(),
                 state: "configuring".to_string(),
-                detail: Some("adding /data/media/movies root folder".to_string()),
+                detail: Some("linking Sonarr, Radarr, Jellyfin & subtitle providers".to_string()),
             });
-            let radarr = ReqwestRadarrClient::new(&cfg.endpoints.radarr_url, Some(radarr_key));
-            if radarr.ensure_root_folder("/data/media/movies").await.is_ok() {
-                events.publish(WsEvent::SetupService {
-                    service: "radarr".to_string(),
-                    state: "ready".to_string(),
-                    detail: Some("/data/media/movies configured".to_string()),
-                });
+            let bazarr = ReqwestBazarrClient::new(&cfg.endpoints.bazarr_url, bazarr_key);
+            let res = match bazarr.wait_ready().await {
+                Ok(()) => {
+                    bazarr
+                        .wire_bazarr(
+                            &cfg.paths.install_dir,
+                            radarr_key.as_deref(),
+                            sonarr_key.as_deref(),
+                            jellyfin_api_key.as_deref(),
+                            &cfg.media.subtitle_languages,
+                            &cfg.media.subtitle_providers,
+                            &cfg.account.username,
+                            &effective_password,
+                        )
+                        .await
+                }
+                Err(e) => Err(e),
+            };
+            match res {
+                Ok(()) => {
+                    events.publish(WsEvent::SetupService {
+                        service: "bazarr".to_string(),
+                        state: "ready".to_string(),
+                        detail: Some(format!(
+                            "languages ({}) & providers configured",
+                            cfg.media.subtitle_languages.join(", ")
+                        )),
+                    });
+                }
+                Err(e) => {
+                    warnings.push(format!("Bazarr wiring warning: {e}"));
+                    events.publish(WsEvent::SetupService {
+                        service: "bazarr".to_string(),
+                        state: "warning".to_string(),
+                        detail: Some(e.to_string()),
+                    });
+                }
+            }
+        } else {
+            warnings.push("Bazarr config.yaml API key not generated yet".to_string());
+        }
+
+        // -----------------------------------------------------------------
+        // 7. Recyclarr TRaSH Guides sync & quality profile promotion
+        // -----------------------------------------------------------------
+        events.publish(WsEvent::SetupPhase {
+            phase: "wiring".to_string(),
+            message: "Syncing Recyclarr TRaSH quality profiles to Radarr & Sonarr…".to_string(),
+            progress_percent: 95,
+        });
+        if let (Some(rk), Some(sk)) = (radarr_key.as_deref(), sonarr_key.as_deref()) {
+            events.publish(WsEvent::SetupService {
+                service: "recyclarr".to_string(),
+                state: "configuring".to_string(),
+                detail: Some("running TRaSH Guides recyclarr sync".to_string()),
+            });
+            match sync_recyclarr(&cfg.paths.install_dir, rk, sk, docker).await {
+                Ok(()) => {
+                    events.publish(WsEvent::SetupService {
+                        service: "recyclarr".to_string(),
+                        state: "ready".to_string(),
+                        detail: Some("TRaSH quality profiles synced".to_string()),
+                    });
+                }
+                Err(e) => {
+                    warnings.push(format!("Recyclarr sync warning: {e}"));
+                    events.publish(WsEvent::SetupService {
+                        service: "recyclarr".to_string(),
+                        state: "warning".to_string(),
+                        detail: Some(e.to_string()),
+                    });
+                }
+            }
+
+            let (r_pref, r_fb) =
+                quality_profile_target("radarr", &cfg.media.quality_tier, &cfg.media.quality_source);
+            let (s_pref, s_fb) =
+                quality_profile_target("sonarr", &cfg.media.quality_tier, &cfg.media.quality_source);
+            if let Some(radarr) = &radarr_client {
+                let _ = radarr.promote_quality_profile(r_pref, r_fb).await;
+            }
+            if let Some(sonarr) = &sonarr_client {
+                let _ = sonarr.promote_quality_profile(s_pref, s_fb).await;
             }
         }
 
-        if let Some(sonarr_key) = cfg.read_arr_api_key("sonarr") {
-            events.publish(WsEvent::SetupService {
-                service: "sonarr".to_string(),
-                state: "configuring".to_string(),
-                detail: Some("adding /data/media/tv root folder".to_string()),
-            });
-            let sonarr = ReqwestSonarrClient::new(&cfg.endpoints.sonarr_url, Some(sonarr_key));
-            if sonarr.ensure_root_folder("/data/media/tv").await.is_ok() {
-                events.publish(WsEvent::SetupService {
-                    service: "sonarr".to_string(),
-                    state: "ready".to_string(),
-                    detail: Some("/data/media/tv configured".to_string()),
-                });
-            }
+        // -----------------------------------------------------------------
+        // 8. Final CheckHealth on Radarr & Sonarr to clear boot warnings
+        // -----------------------------------------------------------------
+        events.publish(WsEvent::SetupPhase {
+            phase: "wiring".to_string(),
+            message: "Running final Radarr/Sonarr health checks…".to_string(),
+            progress_percent: 98,
+        });
+        if let Some(radarr) = &radarr_client {
+            let _ = radarr.check_health().await;
+        }
+        if let Some(sonarr) = &sonarr_client {
+            let _ = sonarr.check_health().await;
         }
     }
 
@@ -456,7 +895,11 @@ pub async fn apply_setup(
 
     events.publish(WsEvent::SetupPhase {
         phase: "complete".to_string(),
-        message: "Setup complete".to_string(),
+        message: if warnings.is_empty() {
+            "All services wired & ready".to_string()
+        } else {
+            format!("Setup complete with {} warning(s)", warnings.len())
+        },
         progress_percent: 100,
     });
     events.publish(WsEvent::SetupDone {
@@ -470,7 +913,6 @@ pub async fn apply_setup(
 fn current_uid() -> u32 {
     #[cfg(unix)]
     {
-        // Avoid libc dependency by reading /proc/self/status when available
         if let Ok(status) = fs::read_to_string("/proc/self/status") {
             for line in status.lines() {
                 if let Some(rest) = line.strip_prefix("Uid:") {

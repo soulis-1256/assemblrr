@@ -99,6 +99,16 @@ impl SetupAnswers {
     pub fn get_bool(&self, key: &str) -> Option<bool> {
         self.values.get(key).and_then(|v| v.as_bool())
     }
+
+    pub fn get_str_list(&self, key: &str) -> Option<Vec<String>> {
+        self.values.get(key)?.as_array().map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::trim))
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

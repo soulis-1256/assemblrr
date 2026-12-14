@@ -3,15 +3,17 @@ use std::sync::Arc;
 
 use assemblrr_core::catalog::CatalogEngine;
 use assemblrr_core::compose::compose_file_paths;
-use assemblrr_core::config::{resolve_tmdb_token_global, Config, EndpointsConfig};
+use assemblrr_core::config::{read_trimmed_file, resolve_tmdb_token_global, Config, EndpointsConfig};
 use assemblrr_core::docker::{expected_services, ContainerPsRow, DockerRunner};
 use assemblrr_core::events::EventBus;
 use assemblrr_core::playback::PlaybackEngine;
 use assemblrr_core::requests::RequestEngine;
 use assemblrr_core::services::{
-    JellyfinClient, RadarrClient, ReqwestJellyfinClient, ReqwestRadarrClient, ReqwestSonarrClient,
-    ReqwestTmdbClient, SonarrClient, TmdbClient,
+    read_bazarr_api_key, JellyfinClient, QbitClient, RadarrClient, ReqwestBazarrClient,
+    ReqwestJellyfinClient, ReqwestProwlarrClient, ReqwestQbitClient, ReqwestRadarrClient,
+    ReqwestSonarrClient, ReqwestTmdbClient, SonarrClient, TmdbClient,
 };
+use assemblrr_protocol::StackHealthIssue;
 use tokio::sync::{Mutex, RwLock};
 
 pub struct RuntimeClients {
@@ -19,6 +21,7 @@ pub struct RuntimeClients {
     pub jellyfin: Arc<dyn JellyfinClient>,
     pub radarr: Option<Arc<dyn RadarrClient>>,
     pub sonarr: Option<Arc<dyn SonarrClient>>,
+    pub qbit: Option<Arc<dyn QbitClient>>,
     pub request_engine: Arc<RequestEngine>,
 }
 
@@ -76,6 +79,7 @@ impl AppState {
             guard.jellyfin.clone(),
             guard.radarr.clone(),
             guard.sonarr.clone(),
+            guard.qbit.clone(),
         )
     }
 
@@ -93,6 +97,67 @@ impl AppState {
             .as_ref()
             .and_then(|c| c.read_jellyfin_api_key());
         (engine, jf_key)
+    }
+
+    pub async fn prowlarr_client(&self) -> Option<ReqwestProwlarrClient> {
+        let cfg = self.current_config().await?;
+        let key = cfg.read_arr_api_key("prowlarr")?;
+        Some(ReqwestProwlarrClient::new(&cfg.endpoints.prowlarr_url, key))
+    }
+
+    pub async fn bazarr_client(&self) -> Option<ReqwestBazarrClient> {
+        let cfg = self.current_config().await?;
+        let key = read_bazarr_api_key(&cfg.paths.install_dir)?;
+        Some(ReqwestBazarrClient::new(&cfg.endpoints.bazarr_url, key))
+    }
+
+    pub async fn radarr_direct_client(&self) -> Option<ReqwestRadarrClient> {
+        let cfg = self.current_config().await?;
+        let key = cfg.read_arr_api_key("radarr")?;
+        Some(ReqwestRadarrClient::new(&cfg.endpoints.radarr_url, Some(key)))
+    }
+
+    pub async fn sonarr_direct_client(&self) -> Option<ReqwestSonarrClient> {
+        let cfg = self.current_config().await?;
+        let key = cfg.read_arr_api_key("sonarr")?;
+        Some(ReqwestSonarrClient::new(&cfg.endpoints.sonarr_url, Some(key)))
+    }
+
+    pub async fn collect_arr_health_issues(&self) -> Vec<StackHealthIssue> {
+        let (radarr, sonarr) = {
+            let guard = self.clients.read().await;
+            (guard.radarr.clone(), guard.sonarr.clone())
+        };
+        let mut issues = Vec::new();
+        let (r_res, s_res) = tokio::join!(
+            async {
+                match radarr {
+                    Some(r) => r.get_health().await.unwrap_or_default(),
+                    None => vec![],
+                }
+            },
+            async {
+                match sonarr {
+                    Some(s) => s.get_health().await.unwrap_or_default(),
+                    None => vec![],
+                }
+            },
+        );
+        for h in r_res {
+            issues.push(StackHealthIssue {
+                service: "radarr".to_string(),
+                severity: h.severity,
+                message: h.message,
+            });
+        }
+        for h in s_res {
+            issues.push(StackHealthIssue {
+                service: "sonarr".to_string(),
+                severity: h.severity,
+                message: h.message,
+            });
+        }
+        issues
     }
 
     pub async fn query_stack_rows(&self, cfg: Option<&Config>) -> Vec<ContainerPsRow> {
@@ -141,11 +206,21 @@ fn build_runtime_clients(
     let sonarr: Option<Arc<dyn SonarrClient>> = sonarr_key
         .map(|k| Arc::new(ReqwestSonarrClient::new(&endpoints.sonarr_url, Some(k))) as Arc<dyn SonarrClient>);
 
+    let qbit: Option<Arc<dyn QbitClient>> = cfg.map(|c| {
+        let sec = c.secrets_dir();
+        let u = read_trimmed_file(&sec.join("auth_username.txt"))
+            .unwrap_or_else(|| c.account.username.clone());
+        let p = read_trimmed_file(&sec.join("auth_password.txt")).unwrap_or_default();
+        Arc::new(ReqwestQbitClient::with_credentials(&endpoints.qbit_url, u, p))
+            as Arc<dyn QbitClient>
+    });
+
     let request_engine = Arc::new(RequestEngine::new(
         tmdb.clone(),
         jellyfin.clone(),
         radarr.clone(),
         sonarr.clone(),
+        qbit.clone(),
         events,
     ));
 
@@ -154,6 +229,7 @@ fn build_runtime_clients(
         jellyfin,
         radarr,
         sonarr,
+        qbit,
         request_engine,
     }
 }

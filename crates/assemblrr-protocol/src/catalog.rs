@@ -84,6 +84,19 @@ pub struct CastMember {
     pub profile_url: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RequestDiagnostics {
+    /// "ok" | "searching" | "blocked" | "unreleased" | "no_releases"
+    pub state: String,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    pub indexer_count: usize,
+    pub download_client_count: usize,
+    pub searching: bool,
+    pub can_retry_search: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct MovieDetailResponse {
     pub tmdb_id: u64,
@@ -102,6 +115,8 @@ pub struct MovieDetailResponse {
     pub resume_position_ticks: Option<u64>,
     pub runtime_ticks: Option<u64>,
     pub download: Option<DownloadProgress>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diagnostics: Option<RequestDiagnostics>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -147,6 +162,8 @@ pub struct TvDetailResponse {
     pub jellyfin_series_id: Option<String>,
     pub play_jellyfin_id: Option<String>,
     pub download: Option<DownloadProgress>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diagnostics: Option<RequestDiagnostics>,
     pub seasons: Vec<SeasonInfo>,
 }
 
@@ -156,6 +173,18 @@ pub struct CreateRequestPayload {
     pub tmdb_id: u64,
     #[serde(default)]
     pub seasons: Option<Vec<u32>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RetrySearchPayload {
+    pub media_type: MediaType,
+    pub tmdb_id: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RetrySearchResponse {
+    pub triggered: bool,
+    pub message: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

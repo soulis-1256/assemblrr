@@ -68,15 +68,32 @@ pub struct MediaConfig {
     /// Quality tier: "4k", "1080p", or "any"
     #[serde(default = "default_quality_tier")]
     pub quality_tier: String,
+    /// Movie source preference: "bluray" (Bluray + WEB) or "web" (WEB-DL only)
+    #[serde(default = "default_quality_source")]
+    pub quality_source: String,
     /// GPU transcoding backend for Jellyfin TV/mobile clients: "none", "amd", "intel", "nvidia"
     #[serde(default = "default_gpu")]
     pub gpu_transcoding: String,
+    /// Preferred primary subtitle ISO 639-1 code (e.g. "en")
     #[serde(default = "default_sub_lang")]
     pub subtitle_language: String,
+    /// All enabled subtitle languages (preferred first)
+    #[serde(default = "default_sub_langs")]
+    pub subtitle_languages: Vec<String>,
+    /// Enabled Bazarr subtitle providers (empty by default; user-selected via search)
+    #[serde(default)]
+    pub subtitle_providers: Vec<String>,
+    /// Selected Prowlarr indexers (empty by default; user-selected via search)
+    #[serde(default)]
+    pub selected_indexers: Vec<String>,
 }
 
 fn default_quality_tier() -> String {
     "4k".to_string()
+}
+
+fn default_quality_source() -> String {
+    "bluray".to_string()
 }
 
 fn default_gpu() -> String {
@@ -85,6 +102,10 @@ fn default_gpu() -> String {
 
 fn default_sub_lang() -> String {
     "en".to_string()
+}
+
+fn default_sub_langs() -> Vec<String> {
+    vec!["en".to_string()]
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -397,8 +418,12 @@ mod tests {
             },
             media: MediaConfig {
                 quality_tier: "4k".to_string(),
+                quality_source: "bluray".to_string(),
                 gpu_transcoding: "amd".to_string(),
                 subtitle_language: "en".to_string(),
+                subtitle_languages: vec!["en".to_string()],
+                subtitle_providers: vec![],
+                selected_indexers: vec![],
             },
             vpn: VpnConfig {
                 enabled: true,

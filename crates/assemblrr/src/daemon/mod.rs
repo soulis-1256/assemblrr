@@ -40,11 +40,21 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/stack/start", post(routes::stack::start))
         .route("/v1/stack/stop", post(routes::stack::stop))
         .route("/v1/stack/restart", post(routes::stack::restart))
+        .route(
+            "/v1/stack/indexers",
+            get(routes::stack::list_indexers).put(routes::stack::update_indexers),
+        )
+        .route(
+            "/v1/stack/subtitle-providers",
+            get(routes::stack::list_subtitle_providers)
+                .put(routes::stack::update_subtitle_providers),
+        )
         .route("/v1/catalog/home", get(routes::catalog::home))
         .route("/v1/catalog/search", get(routes::catalog::search))
         .route("/v1/catalog/movie/{tmdb_id}", get(routes::catalog::movie_detail))
         .route("/v1/catalog/tv/{tmdb_id}", get(routes::catalog::tv_detail))
         .route("/v1/requests", post(routes::requests::create_request))
+        .route("/v1/requests/search", post(routes::requests::retry_search))
         .route("/v1/requests/{id}", delete(routes::requests::cancel_request))
         .route("/v1/downloads", get(routes::requests::list_downloads))
         .route(
@@ -198,6 +208,12 @@ mod tests {
         }
         async fn inspect_health(&self, _: &str) -> Option<String> {
             None
+        }
+        async fn exec_in_container(&self, _: &str, _: &[&str]) -> CoreResult<String> {
+            Ok(String::new())
+        }
+        async fn container_logs(&self, _: &str, _: u32) -> CoreResult<String> {
+            Ok(String::new())
         }
     }
 

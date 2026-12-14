@@ -1,14 +1,27 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use assemblrr_core::compose::{compose_file_paths, materialize_compose_files};
 use assemblrr_core::docker::build_stack_status;
+use assemblrr_core::services::{RadarrClient, SonarrClient};
 use assemblrr_core::CoreError;
-use assemblrr_protocol::{StackActionResponse, StackStatusResponse, WsEvent};
-use axum::extract::State;
+use assemblrr_protocol::{
+    IndexersResponse, StackActionResponse, StackStatusResponse, SubtitleProvidersResponse,
+    UpdateIndexersRequest, UpdateIndexersResponse, UpdateSubtitleProvidersRequest,
+    UpdateSubtitleProvidersResponse, WsEvent,
+};
+use axum::extract::{Query, State};
 use axum::Json;
+use serde::Deserialize;
 
 use crate::daemon::error::DaemonApiError;
 use crate::daemon::state::AppState;
+
+#[derive(Debug, Default, Deserialize)]
+pub struct SearchQuery {
+    #[serde(default)]
+    pub q: Option<String>,
+}
 
 pub async fn status(State(state): State<Arc<AppState>>) -> Json<StackStatusResponse> {
     let cfg = state.current_config().await;
@@ -18,7 +31,108 @@ pub async fn status(State(state): State<Arc<AppState>>) -> Json<StackStatusRespo
     } else {
         Vec::new()
     };
-    Json(build_stack_status(cfg.as_ref(), docker_available, &rows))
+    let mut out = build_stack_status(cfg.as_ref(), docker_available, &rows);
+    if docker_available && cfg.as_ref().is_some_and(|c| c.installed) {
+        out.health_issues = state.collect_arr_health_issues().await;
+    }
+    Json(out)
+}
+
+pub async fn list_indexers(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<SearchQuery>,
+) -> Result<Json<IndexersResponse>, DaemonApiError> {
+    let Some(prowlarr) = state.prowlarr_client().await else {
+        return Ok(Json(IndexersResponse {
+            prowlarr_ready: false,
+            enabled_count: 0,
+            indexers: vec![],
+        }));
+    };
+    match prowlarr.list_indexer_catalog(query.q.as_deref()).await {
+        Ok(catalog) => Ok(Json(catalog)),
+        Err(_) => Ok(Json(IndexersResponse {
+            prowlarr_ready: false,
+            enabled_count: 0,
+            indexers: vec![],
+        })),
+    }
+}
+
+pub async fn update_indexers(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<UpdateIndexersRequest>,
+) -> Result<Json<UpdateIndexersResponse>, DaemonApiError> {
+    let mut cfg = state.current_config().await.ok_or_else(|| {
+        CoreError::NotConfigured("Stack is not configured yet (complete setup first)".to_string())
+    })?;
+    let prowlarr = state.prowlarr_client().await.ok_or_else(|| {
+        CoreError::NotConfigured("Prowlarr API key not found (start stack first)".to_string())
+    })?;
+
+    let result = prowlarr
+        .sync_selected_indexers(&req.selected, cfg.features.byparr_enabled, true)
+        .await?;
+
+    cfg.media.selected_indexers = req.selected;
+    cfg.save(&state.config_path)?;
+    state.reload_config(cfg).await;
+
+    // Give Prowlarr a moment to push indexers to Radarr & Sonarr, then align minSeeders & health
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    if let Some(radarr) = state.radarr_direct_client().await {
+        let _ = radarr.set_indexer_min_seeders(0).await;
+        let _ = radarr.check_health().await;
+    }
+    if let Some(sonarr) = state.sonarr_direct_client().await {
+        let _ = sonarr.set_indexer_min_seeders(0).await;
+        let _ = sonarr.check_health().await;
+    }
+
+    Ok(Json(result))
+}
+
+pub async fn list_subtitle_providers(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<SearchQuery>,
+) -> Result<Json<SubtitleProvidersResponse>, DaemonApiError> {
+    let Some(bazarr) = state.bazarr_client().await else {
+        return Ok(Json(SubtitleProvidersResponse {
+            bazarr_ready: false,
+            enabled_count: 0,
+            providers: vec![],
+        }));
+    };
+    match bazarr
+        .list_provider_catalog(&*state.docker, query.q.as_deref())
+        .await
+    {
+        Ok(catalog) => Ok(Json(catalog)),
+        Err(_) => Ok(Json(SubtitleProvidersResponse {
+            bazarr_ready: false,
+            enabled_count: 0,
+            providers: vec![],
+        })),
+    }
+}
+
+pub async fn update_subtitle_providers(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<UpdateSubtitleProvidersRequest>,
+) -> Result<Json<UpdateSubtitleProvidersResponse>, DaemonApiError> {
+    let mut cfg = state.current_config().await.ok_or_else(|| {
+        CoreError::NotConfigured("Stack is not configured yet (complete setup first)".to_string())
+    })?;
+    let bazarr = state.bazarr_client().await.ok_or_else(|| {
+        CoreError::NotConfigured("Bazarr API key not found (start stack first)".to_string())
+    })?;
+
+    let result = bazarr.update_providers(&req.selected).await?;
+    cfg.media.subtitle_providers = result.selected.clone();
+    cfg.save(&state.config_path)?;
+    state.reload_config(cfg).await;
+
+    Ok(Json(result))
 }
 
 pub async fn start(
@@ -92,7 +206,10 @@ async fn stack_action(
 
     let docker_ok = state.docker.is_available().await;
     let rows = state.query_stack_rows(Some(&cfg)).await;
-    let status = build_stack_status(Some(&cfg), docker_ok, &rows);
+    let mut status = build_stack_status(Some(&cfg), docker_ok, &rows);
+    if docker_ok {
+        status.health_issues = state.collect_arr_health_issues().await;
+    }
     state.events.publish(WsEvent::StackHealth {
         services: status.services.clone(),
     });

@@ -38,6 +38,16 @@ pub trait DockerRunner: Send + Sync {
     ) -> CoreResult<Vec<ContainerPsRow>>;
     async fn list_known_containers(&self, names: &[String]) -> CoreResult<Vec<ContainerPsRow>>;
     async fn inspect_health(&self, container_name: &str) -> Option<String>;
+    async fn exec_in_container(&self, container_name: &str, cmd: &[&str]) -> CoreResult<String>;
+    async fn container_logs(&self, container_name: &str, tail: u32) -> CoreResult<String>;
+    async fn stop_container(&self, container_name: &str) -> CoreResult<()> {
+        let _ = container_name;
+        Ok(())
+    }
+    async fn start_container(&self, container_name: &str) -> CoreResult<()> {
+        let _ = container_name;
+        Ok(())
+    }
 }
 
 #[derive(Debug, Default, Clone)]
@@ -206,6 +216,35 @@ impl DockerRunner for CliDockerRunner {
         let s = String::from_utf8_lossy(&output.stdout).trim().to_string();
         if s.is_empty() { None } else { Some(s) }
     }
+
+    async fn exec_in_container(&self, container_name: &str, cmd: &[&str]) -> CoreResult<String> {
+        let mut args = vec!["exec".to_string(), container_name.to_string()];
+        args.extend(cmd.iter().map(|s| (*s).to_string()));
+        self.run_docker(&args).await
+    }
+
+    async fn container_logs(&self, container_name: &str, tail: u32) -> CoreResult<String> {
+        let output = Command::new("docker")
+            .args(["logs", "--tail", &tail.to_string(), container_name])
+            .output()
+            .await
+            .map_err(|e| CoreError::Docker(format!("docker logs failed: {e}")))?;
+        let mut combined = String::from_utf8_lossy(&output.stdout).to_string();
+        combined.push_str(&String::from_utf8_lossy(&output.stderr));
+        Ok(combined)
+    }
+
+    async fn stop_container(&self, container_name: &str) -> CoreResult<()> {
+        self.run_docker(&["stop".to_string(), container_name.to_string()])
+            .await?;
+        Ok(())
+    }
+
+    async fn start_container(&self, container_name: &str) -> CoreResult<()> {
+        self.run_docker(&["start".to_string(), container_name.to_string()])
+            .await?;
+        Ok(())
+    }
 }
 
 pub fn parse_ps_rows(raw: &str) -> Vec<ContainerPsRow> {
@@ -343,6 +382,7 @@ pub fn build_stack_status(
         ready_count,
         total_count,
         services,
+        health_issues: Vec::new(),
     }
 }
 

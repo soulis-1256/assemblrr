@@ -244,11 +244,26 @@ pub struct RadarrMovie {
     pub title: String,
     pub monitored: bool,
     pub has_file: bool,
+    pub status: String,
+    pub is_available: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArrHealthCheck {
+    pub severity: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArrCommand {
+    pub name: String,
+    pub status: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ArrQueueRecord {
     pub id: u64,
+    pub download_id: Option<String>,
     pub movie_id: Option<u64>,
     pub series_id: Option<u64>,
     pub episode_id: Option<u64>,
@@ -260,6 +275,23 @@ pub struct ArrQueueRecord {
     pub size: f64,
     pub sizeleft: f64,
     pub timeleft: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct QbitTorrentInfo {
+    pub hash: String,
+    pub name: String,
+    pub state: String,
+    pub progress: f64,
+    pub size: u64,
+    pub amount_left: u64,
+    pub dlspeed: u64,
+    pub eta: Option<u64>,
+}
+
+#[async_trait]
+pub trait QbitClient: Send + Sync {
+    async fn list_torrents(&self) -> CoreResult<Vec<QbitTorrentInfo>>;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -298,6 +330,21 @@ pub trait RadarrClient: Send + Sync {
     async fn delete_queue_item(&self, queue_id: u64, remove_from_client: bool) -> CoreResult<()>;
     async fn delete_movie(&self, movie_id: u64, delete_files: bool) -> CoreResult<()>;
     async fn check_health(&self) -> CoreResult<()>;
+    async fn get_health(&self) -> CoreResult<Vec<ArrHealthCheck>> {
+        Ok(vec![])
+    }
+    async fn indexer_count(&self) -> CoreResult<usize> {
+        Ok(0)
+    }
+    async fn download_client_count(&self) -> CoreResult<usize> {
+        Ok(0)
+    }
+    async fn active_commands(&self) -> CoreResult<Vec<ArrCommand>> {
+        Ok(vec![])
+    }
+    async fn trigger_movie_search(&self, _movie_id: u64) -> CoreResult<()> {
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -322,6 +369,21 @@ pub trait SonarrClient: Send + Sync {
     async fn delete_queue_item(&self, queue_id: u64, remove_from_client: bool) -> CoreResult<()>;
     async fn delete_series(&self, series_id: u64, delete_files: bool) -> CoreResult<()>;
     async fn check_health(&self) -> CoreResult<()>;
+    async fn get_health(&self) -> CoreResult<Vec<ArrHealthCheck>> {
+        Ok(vec![])
+    }
+    async fn indexer_count(&self) -> CoreResult<usize> {
+        Ok(0)
+    }
+    async fn download_client_count(&self) -> CoreResult<usize> {
+        Ok(0)
+    }
+    async fn active_commands(&self) -> CoreResult<Vec<ArrCommand>> {
+        Ok(vec![])
+    }
+    async fn trigger_series_search(&self, _series_id: u64) -> CoreResult<()> {
+        Ok(())
+    }
 }
 
 pub fn parse_provider_u64(map: &Option<HashMap<String, String>>, key: &str) -> Option<u64> {

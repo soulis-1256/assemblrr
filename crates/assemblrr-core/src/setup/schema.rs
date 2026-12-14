@@ -6,18 +6,28 @@ use assemblrr_protocol::{
 };
 use serde_json::json;
 
-use crate::config::Config;
+use crate::config::{read_trimmed_file, Config};
 
 /// Canonical single-source-of-truth setup schema (ADR 0005).
 ///
-/// Consumed identically by `naelu`'s onboarding wizard and future `assemblrr` CLI/TUI.
-/// `seerr_enabled` defaults to `false` for `naelu` (`cli_mode = false`).
+/// Covers Account, Storage, Quality & Hardware, Subtitle Languages, Privacy/VPN,
+/// and Optional Services. Indexers and subtitle providers are never hardcoded or
+/// pre-selected here — users search and add them dynamically after stack boot.
 pub fn build_setup_schema(
     preflight: PreflightReport,
     existing: Option<&Config>,
     cli_mode: bool,
 ) -> SetupSchemaResponse {
     let installed = existing.map(|c| c.installed).unwrap_or(false);
+    let has_saved_password = existing
+        .and_then(|c| read_trimmed_file(&c.secrets_dir().join("auth_password.txt")))
+        .is_some();
+    let has_saved_wg_key = existing
+        .and_then(|c| read_trimmed_file(&c.secrets_dir().join("wireguard_private_key.txt")))
+        .is_some();
+    let has_saved_ovpn_pass = existing
+        .and_then(|c| read_trimmed_file(&c.secrets_dir().join("openvpn_password.txt")))
+        .is_some();
 
     let default_user = existing
         .map(|c| c.account.username.clone())
@@ -35,22 +45,32 @@ pub fn build_setup_schema(
     let default_quality = existing
         .map(|c| c.media.quality_tier.clone())
         .unwrap_or_else(|| "4k".to_string());
+    let default_source = existing
+        .map(|c| c.media.quality_source.clone())
+        .unwrap_or_else(|| "bluray".to_string());
     let default_gpu = existing
         .map(|c| c.media.gpu_transcoding.clone())
         .unwrap_or_else(|| preflight.detected_gpu.clone());
     let default_tz = existing
         .map(|c| c.account.timezone.clone())
         .unwrap_or_else(|| preflight.timezone.clone());
-    let default_vpn_enabled = existing.map(|c| c.vpn.enabled).unwrap_or(false);
+    let default_sub_langs = existing
+        .map(|c| c.media.subtitle_languages.clone())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| vec!["en".to_string()]);
+    let default_vpn_enabled = existing.map(|c| c.vpn.enabled).unwrap_or(true);
     let default_vpn_provider = existing
         .map(|c| c.vpn.provider.clone())
         .unwrap_or_else(|| "protonvpn".to_string());
     let default_vpn_type = existing
         .map(|c| c.vpn.vpn_type.clone())
         .unwrap_or_else(|| "wireguard".to_string());
+    let default_vpn_pf = existing.map(|c| c.vpn.port_forwarding).unwrap_or(false);
     let default_wg_addr = existing
         .map(|c| c.vpn.wireguard_addresses.clone())
         .unwrap_or_default();
+    let default_byparr = existing.map(|c| c.features.byparr_enabled).unwrap_or(true);
+    let default_usenet = existing.map(|c| c.features.usenet_enabled).unwrap_or(false);
     let default_seerr = existing
         .map(|c| c.features.seerr_enabled)
         .unwrap_or(cli_mode);
@@ -68,7 +88,7 @@ pub fn build_setup_schema(
         SetupStep {
             id: "account".to_string(),
             title: "Cinema Account".to_string(),
-            description: "Single username and password used across naelu and your local stack."
+            description: "Single username and password wired across Jellyfin, Radarr, Sonarr, Prowlarr, Bazarr, and qBittorrent."
                 .to_string(),
             presentation: None,
             verify_endpoint: Some("/v1/setup/verify/account".to_string()),
@@ -76,7 +96,7 @@ pub fn build_setup_schema(
                 SetupField {
                     id: "auth_username".to_string(),
                     label: "Username".to_string(),
-                    description: Some("Used to sign in to naelu and Jellyfin.".to_string()),
+                    description: Some("Used across naelu and every service WebUI.".to_string()),
                     field_type: FieldType::Text,
                     required: true,
                     secret: false,
@@ -90,11 +110,11 @@ pub fn build_setup_schema(
                     id: "auth_password".to_string(),
                     label: "Password".to_string(),
                     description: Some(
-                        "Stored user-only (0600) under secrets/. Leave empty when updating if unchanged."
+                        "Stored user-only (0600) under secrets/. Leave empty when reconfiguring to keep your current password."
                             .to_string(),
                     ),
                     field_type: FieldType::Password,
-                    required: !installed,
+                    required: !installed && !has_saved_password,
                     secret: true,
                     visibility: FieldVisibility::Express,
                     default_value: None,
@@ -121,7 +141,7 @@ pub fn build_setup_schema(
             id: "storage".to_string(),
             title: "Library Storage".to_string(),
             description:
-                "Choose where container configs and your movie/TV media library live on disk."
+                "Choose where your movie/TV media library and stack config live on disk."
                     .to_string(),
             presentation: Some("disk_picker".to_string()),
             verify_endpoint: Some("/v1/setup/verify/storage".to_string()),
@@ -161,16 +181,16 @@ pub fn build_setup_schema(
         },
         SetupStep {
             id: "quality".to_string(),
-            title: "Video Quality & Hardware".to_string(),
+            title: "Quality & Hardware".to_string(),
             description:
-                "Desktop naelu direct-plays untouched 4K HDR via libmpv; GPU transcoding serves TVs/phones."
+                "TRaSH Guides quality profiles synced via Recyclarr, plus Jellyfin GPU transcoding for TV/mobile devices."
                     .to_string(),
             presentation: Some("quality_cards".to_string()),
             verify_endpoint: None,
             fields: vec![
                 SetupField {
                     id: "quality_tier".to_string(),
-                    label: "Preferred Quality".to_string(),
+                    label: "Preferred Quality Profile".to_string(),
                     description: None,
                     field_type: FieldType::Select,
                     required: true,
@@ -181,7 +201,7 @@ pub fn build_setup_schema(
                         SelectOption {
                             value: "4k".to_string(),
                             label: "4K HDR (2160p)".to_string(),
-                            description: Some("Best visual fidelity, larger storage footprint.".to_string()),
+                            description: Some("Best visual fidelity via Recyclarr TRaSH 4K profile.".to_string()),
                         },
                         SelectOption {
                             value: "1080p".to_string(),
@@ -192,6 +212,30 @@ pub fn build_setup_schema(
                             value: "any".to_string(),
                             label: "Any Available".to_string(),
                             description: Some("Fastest grabs regardless of resolution.".to_string()),
+                        },
+                    ],
+                    when: BTreeMap::new(),
+                    placeholder: None,
+                },
+                SetupField {
+                    id: "quality_source".to_string(),
+                    label: "Movie Source Preference".to_string(),
+                    description: Some("Bluray + WEB allows remux/encode; WEB-DL keeps sizes compact.".to_string()),
+                    field_type: FieldType::Select,
+                    required: true,
+                    secret: false,
+                    visibility: FieldVisibility::Express,
+                    default_value: Some(json!(default_source)),
+                    options: vec![
+                        SelectOption {
+                            value: "bluray".to_string(),
+                            label: "Bluray + WEB".to_string(),
+                            description: Some("Highest bitrate and audio fidelity.".to_string()),
+                        },
+                        SelectOption {
+                            value: "web".to_string(),
+                            label: "WEB-DL Only".to_string(),
+                            description: Some("Faster downloads and smaller files.".to_string()),
                         },
                     ],
                     when: BTreeMap::new(),
@@ -231,19 +275,42 @@ pub fn build_setup_schema(
                     when: BTreeMap::new(),
                     placeholder: None,
                 },
+            ],
+        },
+        SetupStep {
+            id: "subtitles".to_string(),
+            title: "Subtitles (Bazarr)".to_string(),
+            description: "Choose subtitle languages for Bazarr and Jellyfin. Search and enable subtitle providers anytime in Stack → Subtitle Providers once running."
+                .to_string(),
+            presentation: None,
+            verify_endpoint: None,
+            fields: vec![
                 SetupField {
-                    id: "seerr_enabled".to_string(),
-                    label: "Enable Optional Seerr Web UI".to_string(),
-                    description: Some(
-                        "Off by default for naelu (naelu has built-in discovery & requests)."
-                            .to_string(),
-                    ),
-                    field_type: FieldType::Toggle,
-                    required: false,
+                    id: "subtitle_languages".to_string(),
+                    label: "Subtitle Languages".to_string(),
+                    description: Some("First selected language becomes Jellyfin's default.".to_string()),
+                    field_type: FieldType::MultiSelect,
+                    required: true,
                     secret: false,
-                    visibility: FieldVisibility::Advanced,
-                    default_value: Some(json!(default_seerr)),
-                    options: vec![],
+                    visibility: FieldVisibility::Express,
+                    default_value: Some(json!(default_sub_langs)),
+                    options: vec![
+                        SelectOption { value: "en".into(), label: "English".into(), description: None },
+                        SelectOption { value: "el".into(), label: "Greek".into(), description: None },
+                        SelectOption { value: "es".into(), label: "Spanish".into(), description: None },
+                        SelectOption { value: "fr".into(), label: "French".into(), description: None },
+                        SelectOption { value: "de".into(), label: "German".into(), description: None },
+                        SelectOption { value: "it".into(), label: "Italian".into(), description: None },
+                        SelectOption { value: "pt".into(), label: "Portuguese".into(), description: None },
+                        SelectOption { value: "ja".into(), label: "Japanese".into(), description: None },
+                        SelectOption { value: "ko".into(), label: "Korean".into(), description: None },
+                        SelectOption { value: "nl".into(), label: "Dutch".into(), description: None },
+                        SelectOption { value: "pl".into(), label: "Polish".into(), description: None },
+                        SelectOption { value: "tr".into(), label: "Turkish".into(), description: None },
+                        SelectOption { value: "ar".into(), label: "Arabic".into(), description: None },
+                        SelectOption { value: "ru".into(), label: "Russian".into(), description: None },
+                        SelectOption { value: "zh".into(), label: "Chinese".into(), description: None },
+                    ],
                     when: BTreeMap::new(),
                     placeholder: None,
                 },
@@ -251,15 +318,15 @@ pub fn build_setup_schema(
         },
         SetupStep {
             id: "vpn".to_string(),
-            title: "Privacy Tunnel (Optional VPN)".to_string(),
-            description: "Route torrent downloads through Gluetun with kill-switch protection."
+            title: "Privacy Tunnel (VPN)".to_string(),
+            description: "Route qBittorrent (bound to tun0) and Prowlarr searches through Gluetun with kill-switch protection."
                 .to_string(),
             presentation: Some("tunnel_check".to_string()),
             verify_endpoint: Some("/v1/setup/verify/vpn".to_string()),
             fields: vec![
                 SetupField {
                     id: "vpn_enabled".to_string(),
-                    label: "Enable VPN Tunnel".to_string(),
+                    label: "Enable VPN Tunnel (Recommended)".to_string(),
                     description: None,
                     field_type: FieldType::Toggle,
                     required: false,
@@ -280,12 +347,14 @@ pub fn build_setup_schema(
                     visibility: FieldVisibility::Express,
                     default_value: Some(json!(default_vpn_provider)),
                     options: vec![
-                        SelectOption { value: "protonvpn".to_string(), label: "Proton VPN".to_string(), description: None },
-                        SelectOption { value: "mullvad".to_string(), label: "Mullvad".to_string(), description: None },
-                        SelectOption { value: "surfshark".to_string(), label: "Surfshark".to_string(), description: None },
-                        SelectOption { value: "nordvpn".to_string(), label: "NordVPN".to_string(), description: None },
-                        SelectOption { value: "pia".to_string(), label: "Private Internet Access".to_string(), description: None },
-                        SelectOption { value: "airvpn".to_string(), label: "AirVPN".to_string(), description: None },
+                        SelectOption { value: "protonvpn".into(), label: "Proton VPN".into(), description: None },
+                        SelectOption { value: "surfshark".into(), label: "Surfshark".into(), description: None },
+                        SelectOption { value: "mullvad".into(), label: "Mullvad".into(), description: None },
+                        SelectOption { value: "nordvpn".into(), label: "NordVPN".into(), description: None },
+                        SelectOption { value: "pia".into(), label: "Private Internet Access".into(), description: None },
+                        SelectOption { value: "airvpn".into(), label: "AirVPN".into(), description: None },
+                        SelectOption { value: "windscribe".into(), label: "Windscribe".into(), description: None },
+                        SelectOption { value: "ivpn".into(), label: "IVPN".into(), description: None },
                     ],
                     when: vpn_on.clone(),
                     placeholder: None,
@@ -300,18 +369,31 @@ pub fn build_setup_schema(
                     visibility: FieldVisibility::Express,
                     default_value: Some(json!(default_vpn_type)),
                     options: vec![
-                        SelectOption { value: "wireguard".to_string(), label: "WireGuard (Recommended)".to_string(), description: None },
-                        SelectOption { value: "openvpn".to_string(), label: "OpenVPN".to_string(), description: None },
+                        SelectOption { value: "wireguard".into(), label: "WireGuard (Recommended)".into(), description: None },
+                        SelectOption { value: "openvpn".into(), label: "OpenVPN".into(), description: None },
                     ],
+                    when: vpn_on.clone(),
+                    placeholder: None,
+                },
+                SetupField {
+                    id: "vpn_port_forwarding".to_string(),
+                    label: "Enable VPN Port Forwarding".to_string(),
+                    description: Some("Only enable if your provider supports Gluetun port forwarding.".to_string()),
+                    field_type: FieldType::Toggle,
+                    required: false,
+                    secret: false,
+                    visibility: FieldVisibility::Advanced,
+                    default_value: Some(json!(default_vpn_pf)),
+                    options: vec![],
                     when: vpn_on,
                     placeholder: None,
                 },
                 SetupField {
                     id: "wireguard_private_key".to_string(),
                     label: "WireGuard Private Key".to_string(),
-                    description: None,
+                    description: Some("Leave blank when reconfiguring to keep existing saved key.".to_string()),
                     field_type: FieldType::Password,
-                    required: true,
+                    required: !installed && !has_saved_wg_key,
                     secret: true,
                     visibility: FieldVisibility::Express,
                     default_value: None,
@@ -330,7 +412,7 @@ pub fn build_setup_schema(
                     default_value: Some(json!(default_wg_addr)),
                     options: vec![],
                     when: vpn_wg,
-                    placeholder: Some("10.2.0.2/32".to_string()),
+                    placeholder: Some("10.14.0.2/32".to_string()),
                 },
                 SetupField {
                     id: "openvpn_user".to_string(),
@@ -350,12 +432,61 @@ pub fn build_setup_schema(
                     label: "OpenVPN Password".to_string(),
                     description: None,
                     field_type: FieldType::Password,
-                    required: true,
+                    required: !installed && !has_saved_ovpn_pass,
                     secret: true,
                     visibility: FieldVisibility::Express,
                     default_value: None,
                     options: vec![],
                     when: vpn_ovpn,
+                    placeholder: None,
+                },
+            ],
+        },
+        SetupStep {
+            id: "sources".to_string(),
+            title: "Optional Services".to_string(),
+            description: "Toggle optional Compose overlays. Once the stack starts, search and add Prowlarr indexers anytime in Stack → Manage Indexers."
+                .to_string(),
+            presentation: None,
+            verify_endpoint: None,
+            fields: vec![
+                SetupField {
+                    id: "byparr_enabled".to_string(),
+                    label: "Enable Byparr (Cloudflare Solver)".to_string(),
+                    description: Some("Optional solver proxy helping Prowlarr reach Cloudflare-protected endpoints.".to_string()),
+                    field_type: FieldType::Toggle,
+                    required: false,
+                    secret: false,
+                    visibility: FieldVisibility::Express,
+                    default_value: Some(json!(default_byparr)),
+                    options: vec![],
+                    when: BTreeMap::new(),
+                    placeholder: None,
+                },
+                SetupField {
+                    id: "usenet_enabled".to_string(),
+                    label: "Enable SABnzbd (Usenet)".to_string(),
+                    description: Some("Optional Usenet downloader overlay (:8085).".to_string()),
+                    field_type: FieldType::Toggle,
+                    required: false,
+                    secret: false,
+                    visibility: FieldVisibility::Advanced,
+                    default_value: Some(json!(default_usenet)),
+                    options: vec![],
+                    when: BTreeMap::new(),
+                    placeholder: None,
+                },
+                SetupField {
+                    id: "seerr_enabled".to_string(),
+                    label: "Enable Optional Seerr Web UI".to_string(),
+                    description: Some("Off by default for naelu (:5055).".to_string()),
+                    field_type: FieldType::Toggle,
+                    required: false,
+                    secret: false,
+                    visibility: FieldVisibility::Advanced,
+                    default_value: Some(json!(default_seerr)),
+                    options: vec![],
+                    when: BTreeMap::new(),
                     placeholder: None,
                 },
             ],

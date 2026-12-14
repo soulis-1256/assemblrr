@@ -3,11 +3,12 @@ use std::time::Duration;
 use async_trait::async_trait;
 use reqwest::Client;
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{json, Value};
 
 use crate::error::{CoreError, CoreResult};
 use crate::services::traits::{
-    AddMovieRequest, ArrQualityProfile, ArrQueueRecord, ArrRootFolder, RadarrClient, RadarrMovie,
+    AddMovieRequest, ArrCommand, ArrHealthCheck, ArrQualityProfile, ArrQueueRecord, ArrRootFolder,
+    RadarrClient, RadarrMovie,
 };
 
 pub struct ReqwestRadarrClient {
@@ -19,7 +20,7 @@ pub struct ReqwestRadarrClient {
 impl ReqwestRadarrClient {
     pub fn new(base_url: impl Into<String>, api_key: Option<String>) -> Self {
         let http = Client::builder()
-            .timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(20))
             .build()
             .unwrap_or_else(|_| Client::new());
         Self {
@@ -61,27 +62,284 @@ impl ReqwestRadarrClient {
         })
     }
 
-    pub async fn ensure_root_folder(&self, path: &str) -> CoreResult<()> {
-        let existing = self.list_root_folders().await?;
-        if existing.iter().any(|f| f.path == path) {
-            return Ok(());
-        }
+    async fn put_json(&self, path: &str, body: &Value) -> CoreResult<Value> {
         let resp = self
             .http
-            .post(format!("{}/api/v3/rootfolder", self.base_url))
+            .put(format!("{}{path}", self.base_url))
             .header("X-Api-Key", self.key()?)
-            .json(&json!({ "path": path }))
+            .json(body)
             .send()
             .await
             .map_err(|e| CoreError::Upstream {
                 service: "radarr".to_string(),
                 message: e.to_string(),
             })?;
-        if !resp.status().is_success() {
+        let st = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if !st.is_success() {
             return Err(CoreError::Upstream {
                 service: "radarr".to_string(),
-                message: format!("add rootfolder HTTP {}", resp.status()),
+                message: format!("PUT {path} HTTP {st}: {}", text.chars().take(200).collect::<String>()),
             });
+        }
+        serde_json::from_str(&text).or(Ok(Value::Null))
+    }
+
+    async fn post_json(&self, path: &str, body: &Value) -> CoreResult<Value> {
+        let resp = self
+            .http
+            .post(format!("{}{path}", self.base_url))
+            .header("X-Api-Key", self.key()?)
+            .json(body)
+            .send()
+            .await
+            .map_err(|e| CoreError::Upstream {
+                service: "radarr".to_string(),
+                message: e.to_string(),
+            })?;
+        let st = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if !st.is_success() {
+            return Err(CoreError::Upstream {
+                service: "radarr".to_string(),
+                message: format!("POST {path} HTTP {st}: {}", text.chars().take(200).collect::<String>()),
+            });
+        }
+        serde_json::from_str(&text).or(Ok(Value::Null))
+    }
+
+    pub async fn wait_ready(&self) -> CoreResult<()> {
+        for _ in 0..20 {
+            if self.get_json::<Value>("/api/v3/system/status").await.is_ok() {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+        Err(CoreError::Upstream {
+            service: "radarr".to_string(),
+            message: "Radarr API did not become ready in time".to_string(),
+        })
+    }
+
+    pub async fn ensure_root_folder(&self, path: &str) -> CoreResult<()> {
+        let existing = self.list_root_folders().await?;
+        if !existing.iter().any(|f| f.path == path) {
+            self.post_json("/api/v3/rootfolder", &json!({ "path": path }))
+                .await?;
+        }
+        Ok(())
+    }
+
+    pub async fn wire_qbit_client(
+        &self,
+        qbit_host: &str,
+        username: &str,
+        password: &str,
+    ) -> CoreResult<()> {
+        let existing: Vec<Value> = self.get_json("/api/v3/downloadclient").await.unwrap_or_default();
+        let existing_id = existing
+            .iter()
+            .find(|c| {
+                c.get("implementation").and_then(|v| v.as_str()) == Some("QBittorrent")
+                    || c.get("implementationName").and_then(|v| v.as_str()) == Some("qBittorrent")
+            })
+            .and_then(|c| c.get("id").and_then(|v| v.as_u64()));
+
+        let schemas: Vec<Value> = self
+            .get_json("/api/v3/downloadclient/schema")
+            .await
+            .unwrap_or_default();
+        let mut payload = schemas
+            .into_iter()
+            .find(|s| s.get("implementation").and_then(|v| v.as_str()) == Some("QBittorrent"))
+            .unwrap_or_else(|| {
+                json!({
+                    "name": "qBittorrent",
+                    "implementation": "QBittorrent",
+                    "implementationName": "qBittorrent",
+                    "configContract": "QBittorrentSettings",
+                    "fields": [
+                        {"name": "host", "value": qbit_host},
+                        {"name": "port", "value": 8081},
+                        {"name": "useSsl", "value": false},
+                        {"name": "urlBase", "value": ""},
+                        {"name": "username", "value": username},
+                        {"name": "password", "value": password},
+                        {"name": "movieCategory", "value": "movies"},
+                    ]
+                })
+            });
+
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("enable".into(), json!(true));
+            obj.insert("removeCompletedDownloads".into(), json!(true));
+            obj.insert("removeFailedDownloads".into(), json!(true));
+            obj.insert("name".into(), json!("qBittorrent"));
+            obj.insert("priority".into(), json!(1));
+            obj.insert("tags".into(), json!([]));
+            if let Some(fields) = obj.get_mut("fields").and_then(|v| v.as_array_mut()) {
+                for f in fields.iter_mut() {
+                    match f.get("name").and_then(|v| v.as_str()).unwrap_or("") {
+                        "host" => f["value"] = json!(qbit_host),
+                        "port" => f["value"] = json!(8081),
+                        "useSsl" => f["value"] = json!(false),
+                        "urlBase" => f["value"] = json!(""),
+                        "username" => f["value"] = json!(username),
+                        "password" => f["value"] = json!(password),
+                        "movieCategory" => f["value"] = json!("movies"),
+                        "movieImportedCategory" => f["value"] = json!(""),
+                        "recentMoviePriority" | "olderMoviePriority" | "initialState" | "contentLayout" => {
+                            f["value"] = json!(0)
+                        }
+                        "sequentialOrder" | "firstAndLast" => f["value"] = json!(false),
+                        _ => {}
+                    }
+                }
+            }
+            if let Some(id) = existing_id {
+                obj.insert("id".into(), json!(id));
+            }
+        }
+
+        if let Some(id) = existing_id {
+            self.put_json(&format!("/api/v3/downloadclient/{id}"), &payload)
+                .await?;
+        } else {
+            self.post_json("/api/v3/downloadclient", &payload).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn wire_full_service(
+        &self,
+        qbit_host: &str,
+        username: &str,
+        password: &str,
+    ) -> CoreResult<()> {
+        self.ensure_root_folder("/data/media/movies").await?;
+        self.wire_qbit_client(qbit_host, username, password).await?;
+
+        // Enable hardlinks & disable recycle bin
+        if let Ok(mut mgmt) = self.get_json::<Value>("/api/v3/config/mediamanagement").await {
+            if let Some(obj) = mgmt.as_object_mut() {
+                obj.insert("copyUsingHardlinks".into(), json!(true));
+                obj.insert("enableMediaManagement".into(), json!(true));
+                obj.insert("autoUnmonitorPreviouslyDownloadedMovies".into(), json!(true));
+                obj.insert("recycleBin".into(), json!(""));
+                obj.insert("recycleBinCleanupDays".into(), json!(0));
+            }
+            let _ = self.put_json("/api/v3/config/mediamanagement", &mgmt).await;
+        }
+
+        // Naming convention
+        if let Ok(mut naming) = self.get_json::<Value>("/api/v3/config/naming").await {
+            if let Some(obj) = naming.as_object_mut() {
+                obj.insert("renameMovies".into(), json!(true));
+                obj.insert(
+                    "standardMovieFormat".into(),
+                    json!("{Movie CleanTitle} ({Release Year}) {Quality Full}"),
+                );
+                obj.insert(
+                    "movieFolderFormat".into(),
+                    json!("{Movie CleanTitle} ({Release Year})"),
+                );
+            }
+            let _ = self.put_json("/api/v3/config/naming", &naming).await;
+        }
+
+        // Relax quality minSize=0
+        if let Ok(mut defs) = self.get_json::<Vec<Value>>("/api/v3/qualitydefinition").await {
+            for d in defs.iter_mut() {
+                if let Some(obj) = d.as_object_mut() {
+                    obj.insert("minSize".into(), json!(0));
+                }
+            }
+            let _ = self
+                .put_json("/api/v3/qualitydefinition/update", &Value::Array(defs))
+                .await;
+        }
+
+        // Forms auth
+        if let Ok(mut host_cfg) = self.get_json::<Value>("/api/v3/config/host").await {
+            if let Some(obj) = host_cfg.as_object_mut() {
+                obj.insert("authenticationMethod".into(), json!("forms"));
+                obj.insert("authenticationRequired".into(), json!("enabled"));
+                obj.insert("username".into(), json!(username));
+                obj.insert("password".into(), json!(password));
+                obj.insert("passwordConfirmation".into(), json!(password));
+            }
+            let _ = self.put_json("/api/v3/config/host", &host_cfg).await;
+        }
+
+        Ok(())
+    }
+
+    pub async fn set_indexer_min_seeders(&self, min_seeders: u32) -> CoreResult<()> {
+        let indexers: Vec<Value> = self.get_json("/api/v3/indexer").await.unwrap_or_default();
+        for mut idx in indexers {
+            let Some(id) = idx.get("id").and_then(|v| v.as_u64()) else {
+                continue;
+            };
+            if let Some(fields) = idx.get_mut("fields").and_then(|v| v.as_array_mut()) {
+                for f in fields.iter_mut() {
+                    if f.get("name").and_then(|v| v.as_str()) == Some("minimumSeeders") {
+                        f["value"] = json!(min_seeders);
+                    }
+                }
+            }
+            let _ = self.put_json(&format!("/api/v3/indexer/{id}"), &idx).await;
+        }
+        Ok(())
+    }
+
+    pub async fn promote_quality_profile(&self, preferred: &str, fallback: &str) -> CoreResult<()> {
+        let profiles = self.list_quality_profiles().await?;
+        let matched = profiles
+            .iter()
+            .find(|p| p.name.eq_ignore_ascii_case(preferred))
+            .or_else(|| profiles.iter().find(|p| p.name.eq_ignore_ascii_case(fallback)));
+        let Some(target) = matched else {
+            return Ok(());
+        };
+        if target.id == 1 {
+            return Ok(());
+        }
+        let Ok(src) = self
+            .get_json::<Value>(&format!("/api/v3/qualityprofile/{}", target.id))
+            .await
+        else {
+            return Ok(());
+        };
+        let mut tmp = src.clone();
+        if let Some(obj) = tmp.as_object_mut() {
+            obj.insert("name".into(), json!(format!("{}.__assemblrr_tmp", target.name)));
+        }
+        if self
+            .put_json(&format!("/api/v3/qualityprofile/{}", target.id), &tmp)
+            .await
+            .is_err()
+        {
+            return Ok(());
+        }
+        let mut dest = src.clone();
+        if let Some(obj) = dest.as_object_mut() {
+            obj.insert("id".into(), json!(1));
+            obj.insert("name".into(), json!(target.name));
+        }
+        if self.put_json("/api/v3/qualityprofile/1", &dest).await.is_ok() {
+            let _ = self
+                .http
+                .delete(format!(
+                    "{}/api/v3/qualityprofile/{}",
+                    self.base_url, target.id
+                ))
+                .header("X-Api-Key", self.key()?)
+                .send()
+                .await;
+        } else {
+            let _ = self
+                .put_json(&format!("/api/v3/qualityprofile/{}", target.id), &src)
+                .await;
         }
         Ok(())
     }
@@ -99,6 +357,8 @@ impl RadarrClient for ReqwestRadarrClient {
                 title: m.title,
                 monitored: m.monitored,
                 has_file: m.has_file,
+                status: m.status.unwrap_or_else(|| "released".to_string()),
+                is_available: m.is_available.unwrap_or(true),
             })
             .collect())
     }
@@ -112,6 +372,7 @@ impl RadarrClient for ReqwestRadarrClient {
             .into_iter()
             .map(|r| ArrQueueRecord {
                 id: r.id,
+                download_id: r.download_id,
                 movie_id: r.movie_id,
                 series_id: None,
                 episode_id: None,
@@ -177,6 +438,8 @@ impl RadarrClient for ReqwestRadarrClient {
             title: m.title,
             monitored: m.monitored,
             has_file: m.has_file,
+            status: m.status.unwrap_or_else(|| "released".to_string()),
+            is_available: m.is_available.unwrap_or(true),
         })
     }
 
@@ -231,12 +494,67 @@ impl RadarrClient for ReqwestRadarrClient {
 
     async fn check_health(&self) -> CoreResult<()> {
         let _ = self
-            .http
-            .post(format!("{}/api/v3/command", self.base_url))
-            .header("X-Api-Key", self.key()?)
-            .json(&json!({ "name": "CheckHealth" }))
-            .send()
+            .post_json("/api/v3/command", &json!({ "name": "CheckHealth" }))
             .await;
+        Ok(())
+    }
+
+    async fn get_health(&self) -> CoreResult<Vec<ArrHealthCheck>> {
+        let raw: Vec<RawHealth> = self.get_json("/api/v3/health").await.unwrap_or_default();
+        Ok(raw
+            .into_iter()
+            .map(|h| ArrHealthCheck {
+                severity: h.check_type.unwrap_or_else(|| "warning".to_string()),
+                message: h.message.unwrap_or_default(),
+            })
+            .collect())
+    }
+
+    async fn indexer_count(&self) -> CoreResult<usize> {
+        let list: Vec<Value> = self.get_json("/api/v3/indexer").await.unwrap_or_default();
+        Ok(list
+            .iter()
+            .filter(|i| i.get("enable").and_then(|v| v.as_bool()).unwrap_or(true))
+            .count())
+    }
+
+    async fn download_client_count(&self) -> CoreResult<usize> {
+        let list: Vec<Value> = self
+            .get_json("/api/v3/downloadclient")
+            .await
+            .unwrap_or_default();
+        Ok(list
+            .iter()
+            .filter(|c| c.get("enable").and_then(|v| v.as_bool()).unwrap_or(true))
+            .count())
+    }
+
+    async fn active_commands(&self) -> CoreResult<Vec<ArrCommand>> {
+        let list: Vec<RawCommand> = self.get_json("/api/v3/command").await.unwrap_or_default();
+        Ok(list
+            .into_iter()
+            .filter(|c| {
+                matches!(
+                    c.status.as_deref().unwrap_or(""),
+                    "queued" | "started"
+                )
+            })
+            .map(|c| ArrCommand {
+                name: c.name.unwrap_or_default(),
+                status: c.status.unwrap_or_default(),
+            })
+            .collect())
+    }
+
+    async fn trigger_movie_search(&self, movie_id: u64) -> CoreResult<()> {
+        self.post_json(
+            "/api/v3/command",
+            &json!({
+                "name": "MoviesSearch",
+                "movieIds": [movie_id],
+            }),
+        )
+        .await?;
         Ok(())
     }
 }
@@ -251,6 +569,8 @@ struct RawMovie {
     monitored: bool,
     #[serde(default)]
     has_file: bool,
+    status: Option<String>,
+    is_available: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -269,6 +589,7 @@ struct RawQueueMovie {
 #[serde(rename_all = "camelCase")]
 struct RawQueueRecord {
     id: u64,
+    download_id: Option<String>,
     movie_id: Option<u64>,
     movie: Option<RawQueueMovie>,
     title: Option<String>,
@@ -277,4 +598,17 @@ struct RawQueueRecord {
     size: Option<f64>,
     sizeleft: Option<f64>,
     timeleft: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RawHealth {
+    #[serde(rename = "type")]
+    check_type: Option<String>,
+    message: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RawCommand {
+    name: Option<String>,
+    status: Option<String>,
 }

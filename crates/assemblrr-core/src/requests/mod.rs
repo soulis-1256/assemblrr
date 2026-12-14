@@ -4,14 +4,15 @@ use std::time::Instant;
 
 use assemblrr_protocol::{
     CancelRequestResponse, CreateRequestPayload, CreateRequestResponse, DownloadItem,
-    DownloadsResponse, MediaType, WsEvent,
+    DownloadsResponse, MediaType, RetrySearchPayload, RetrySearchResponse, WsEvent,
 };
 use tokio::sync::Mutex;
 
 use crate::error::{CoreError, CoreResult};
 use crate::events::EventBus;
 use crate::services::{
-    AddMovieRequest, ArrQueueRecord, JellyfinClient, RadarrClient, SonarrClient, TmdbClient,
+    AddMovieRequest, ArrQueueRecord, JellyfinClient, QbitClient, QbitTorrentInfo, RadarrClient,
+    SonarrClient, TmdbClient,
 };
 
 pub struct RequestEngine {
@@ -19,6 +20,7 @@ pub struct RequestEngine {
     jellyfin: Arc<dyn JellyfinClient>,
     radarr: Option<Arc<dyn RadarrClient>>,
     sonarr: Option<Arc<dyn SonarrClient>>,
+    qbit: Option<Arc<dyn QbitClient>>,
     events: EventBus,
     tracker: Mutex<QueueTracker>,
 }
@@ -42,6 +44,7 @@ impl RequestEngine {
         jellyfin: Arc<dyn JellyfinClient>,
         radarr: Option<Arc<dyn RadarrClient>>,
         sonarr: Option<Arc<dyn SonarrClient>>,
+        qbit: Option<Arc<dyn QbitClient>>,
         events: EventBus,
     ) -> Self {
         Self {
@@ -49,6 +52,7 @@ impl RequestEngine {
             jellyfin,
             radarr,
             sonarr,
+            qbit,
             events,
             tracker: Mutex::new(QueueTracker::default()),
         }
@@ -61,6 +65,64 @@ impl RequestEngine {
         match payload.media_type {
             MediaType::Movie => self.request_movie(payload.tmdb_id).await,
             MediaType::Tv => self.request_tv(payload.tmdb_id, payload.seasons.as_deref()).await,
+        }
+    }
+
+    pub async fn retry_search(
+        &self,
+        payload: &RetrySearchPayload,
+    ) -> CoreResult<RetrySearchResponse> {
+        match payload.media_type {
+            MediaType::Movie => {
+                let radarr = self.radarr.as_ref().ok_or_else(|| {
+                    CoreError::NotConfigured("Radarr is not configured".to_string())
+                })?;
+                let movies = radarr.list_movies().await?;
+                let movie = movies
+                    .into_iter()
+                    .find(|m| m.tmdb_id == payload.tmdb_id)
+                    .ok_or_else(|| {
+                        CoreError::NotFound(format!(
+                            "Movie {} is not in Radarr yet",
+                            payload.tmdb_id
+                        ))
+                    })?;
+                radarr.trigger_movie_search(movie.id).await?;
+                Ok(RetrySearchResponse {
+                    triggered: true,
+                    message: format!("Triggered Radarr indexer search for '{}'", movie.title),
+                })
+            }
+            MediaType::Tv => {
+                let sonarr = self.sonarr.as_ref().ok_or_else(|| {
+                    CoreError::NotConfigured("Sonarr is not configured".to_string())
+                })?;
+                let tvdb_id = self
+                    .tmdb
+                    .tv_external_tvdb_id(payload.tmdb_id)
+                    .await?
+                    .ok_or_else(|| {
+                        CoreError::NotFound(format!(
+                            "Could not resolve TVDB ID for TMDB show {}",
+                            payload.tmdb_id
+                        ))
+                    })?;
+                let series_list = sonarr.list_series().await?;
+                let series = series_list
+                    .into_iter()
+                    .find(|s| s.tvdb_id == tvdb_id)
+                    .ok_or_else(|| {
+                        CoreError::NotFound(format!(
+                            "Show {} is not in Sonarr yet",
+                            payload.tmdb_id
+                        ))
+                    })?;
+                sonarr.trigger_series_search(series.id).await?;
+                Ok(RetrySearchResponse {
+                    triggered: true,
+                    message: format!("Triggered Sonarr indexer search for '{}'", series.title),
+                })
+            }
         }
     }
 
@@ -292,34 +354,62 @@ impl RequestEngine {
     pub async fn list_downloads(&self) -> CoreResult<DownloadsResponse> {
         let mut items = Vec::new();
         let now = Instant::now();
-        let mut tracker = self.tracker.lock().await;
 
-        if let Some(radarr) = &self.radarr {
-            if let Ok(queue) = radarr.get_queue().await {
-                for rec in queue {
-                    items.push(record_to_download_item(
-                        "radarr",
-                        MediaType::Movie,
-                        &rec,
-                        &mut tracker.prev_bytes_left,
-                        now,
-                    ));
+        let (radarr_q, sonarr_q, qbit_torrents) = tokio::join!(
+            async {
+                match &self.radarr {
+                    Some(r) => r.get_queue().await.unwrap_or_default(),
+                    None => Vec::new(),
                 }
-            }
+            },
+            async {
+                match &self.sonarr {
+                    Some(s) => s.get_queue().await.unwrap_or_default(),
+                    None => Vec::new(),
+                }
+            },
+            async {
+                match &self.qbit {
+                    Some(q) => q.list_torrents().await.unwrap_or_default(),
+                    None => Vec::new(),
+                }
+            },
+        );
+
+        let qbit_by_hash: HashMap<String, QbitTorrentInfo> = qbit_torrents
+            .into_iter()
+            .map(|t| (t.hash.to_ascii_lowercase(), t))
+            .collect();
+
+        let mut tracker = self.tracker.lock().await;
+        for rec in &radarr_q {
+            let live_t = rec
+                .download_id
+                .as_deref()
+                .and_then(|id| qbit_by_hash.get(&id.to_ascii_lowercase()));
+            items.push(record_to_download_item(
+                "radarr",
+                MediaType::Movie,
+                rec,
+                live_t,
+                &mut tracker.prev_bytes_left,
+                now,
+            ));
         }
 
-        if let Some(sonarr) = &self.sonarr {
-            if let Ok(queue) = sonarr.get_queue().await {
-                for rec in queue {
-                    items.push(record_to_download_item(
-                        "sonarr",
-                        MediaType::Tv,
-                        &rec,
-                        &mut tracker.prev_bytes_left,
-                        now,
-                    ));
-                }
-            }
+        for rec in &sonarr_q {
+            let live_t = rec
+                .download_id
+                .as_deref()
+                .and_then(|id| qbit_by_hash.get(&id.to_ascii_lowercase()));
+            items.push(record_to_download_item(
+                "sonarr",
+                MediaType::Tv,
+                rec,
+                live_t,
+                &mut tracker.prev_bytes_left,
+                now,
+            ));
         }
 
         Ok(DownloadsResponse { downloads: items })
@@ -406,14 +496,56 @@ impl RequestEngine {
     }
 }
 
+pub fn map_qbit_state(state: &str) -> &'static str {
+    match state {
+        "downloading" | "forcedDL" | "allocating" => "downloading",
+        "metaDL" | "forcedMetaDL" => "fetching metadata",
+        "stalledDL" => "stalled",
+        "pausedDL" | "stoppedDL" => "paused",
+        "queuedDL" => "queued",
+        "checkingDL" | "checkingUP" | "checkingResumeData" | "moving" => "checking",
+        "uploading" | "stalledUP" | "forcedUP" | "pausedUP" | "stoppedUP" | "queuedUP" => {
+            "importing"
+        }
+        _ => "downloading",
+    }
+}
+
 fn record_to_download_item(
     service: &str,
     media_type: MediaType,
     rec: &ArrQueueRecord,
+    live_qbit: Option<&QbitTorrentInfo>,
     prev_map: &mut HashMap<String, (u64, Instant)>,
     now: Instant,
 ) -> DownloadItem {
     let request_id = format!("{service}:{}", rec.id);
+    let arr_importing = queue_record_is_importing(rec);
+
+    if let (Some(t), false) = (live_qbit, arr_importing) {
+        let percent = ((t.progress.clamp(0.0, 1.0)) * 1000.0).round() / 10.0;
+        let status = map_qbit_state(&t.state).to_string();
+        let speed_bytes_per_sec = if t.dlspeed > 0 { Some(t.dlspeed) } else { None };
+        prev_map.insert(request_id.clone(), (t.amount_left, now));
+
+        return DownloadItem {
+            request_id,
+            arr_service: service.to_string(),
+            arr_queue_id: rec.id,
+            media_type,
+            tmdb_id: rec.tmdb_id,
+            tvdb_id: rec.tvdb_id,
+            title: rec.title.clone(),
+            release_title: rec.title.clone(),
+            status,
+            percent,
+            size_bytes: t.size,
+            size_left_bytes: t.amount_left,
+            speed_bytes_per_sec,
+            eta_seconds: t.eta,
+        };
+    }
+
     let size_bytes = rec.size.max(0.0) as u64;
     let size_left_bytes = rec.sizeleft.max(0.0) as u64;
 
@@ -427,8 +559,12 @@ fn record_to_download_item(
     });
     prev_map.insert(request_id.clone(), (size_left_bytes, now));
 
-    let status = if queue_record_is_importing(rec) {
+    let status = if arr_importing {
         "importing".to_string()
+    } else if rec.tracked_download_state.as_deref() == Some("downloading")
+        && rec.status.eq_ignore_ascii_case("queued")
+    {
+        "downloading".to_string()
     } else {
         rec.status.to_ascii_lowercase()
     };
@@ -625,6 +761,8 @@ mod tests {
                 title: "Dune".into(),
                 monitored: true,
                 has_file: false,
+                status: "released".into(),
+                is_available: true,
             }])
         }
         async fn get_queue(&self) -> CoreResult<Vec<ArrQueueRecord>> {
@@ -649,6 +787,8 @@ mod tests {
                 title: req.title.clone(),
                 monitored: true,
                 has_file: false,
+                status: "released".into(),
+                is_available: true,
             })
         }
         async fn delete_queue_item(&self, queue_id: u64, remove_from_client: bool) -> CoreResult<()> {
@@ -666,6 +806,32 @@ mod tests {
         async fn check_health(&self) -> CoreResult<()> {
             Ok(())
         }
+        async fn get_health(&self) -> CoreResult<Vec<ArrHealthCheck>> {
+            Ok(vec![])
+        }
+        async fn indexer_count(&self) -> CoreResult<usize> {
+            Ok(2)
+        }
+        async fn download_client_count(&self) -> CoreResult<usize> {
+            Ok(1)
+        }
+        async fn active_commands(&self) -> CoreResult<Vec<ArrCommand>> {
+            Ok(vec![])
+        }
+        async fn trigger_movie_search(&self, _: u64) -> CoreResult<()> {
+            Ok(())
+        }
+    }
+
+    struct MockQbit {
+        torrents: Vec<QbitTorrentInfo>,
+    }
+
+    #[async_trait]
+    impl QbitClient for MockQbit {
+        async fn list_torrents(&self) -> CoreResult<Vec<QbitTorrentInfo>> {
+            Ok(self.torrents.clone())
+        }
     }
 
     #[test]
@@ -676,10 +842,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn enriches_stale_queued_arr_record_with_live_qbit_progress() {
+        let radarr = Arc::new(MockRadarr {
+            queue: Mutex::new(vec![ArrQueueRecord {
+                id: 99,
+                download_id: Some("E9369A1989ACA7CEC91E19AC66C24D340019384C".into()),
+                movie_id: Some(9),
+                series_id: None,
+                episode_id: None,
+                tmdb_id: Some(438631),
+                tvdb_id: None,
+                title: "Dune.2021.2160p".into(),
+                status: "queued".into(),
+                tracked_download_state: Some("downloading".into()),
+                size: 0.0,
+                sizeleft: 0.0,
+                timeleft: None,
+            }]),
+            deleted_queue_ids: Mutex::new(vec![]),
+            deleted_movie_ids: Mutex::new(vec![]),
+        });
+        let qbit = Arc::new(MockQbit {
+            torrents: vec![QbitTorrentInfo {
+                hash: "e9369a1989aca7cec91e19ac66c24d340019384c".into(),
+                name: "Dune.2021.2160p".into(),
+                state: "downloading".into(),
+                progress: 0.125,
+                size: 20_000_000_000,
+                amount_left: 17_500_000_000,
+                dlspeed: 12_500_000,
+                eta: Some(1400),
+            }],
+        });
+        let engine = RequestEngine::new(
+            Arc::new(MockTmdb),
+            Arc::new(MockJellyfin {
+                refresh_called: AtomicBool::new(false),
+            }),
+            Some(radarr),
+            None,
+            Some(qbit),
+            EventBus::default(),
+        );
+        let dls = engine.list_downloads().await.unwrap().downloads;
+        assert_eq!(dls.len(), 1);
+        assert_eq!(dls[0].status, "downloading");
+        assert!((dls[0].percent - 12.5).abs() < 0.01);
+        assert_eq!(dls[0].speed_bytes_per_sec, Some(12_500_000));
+        assert_eq!(dls[0].eta_seconds, Some(1400));
+        assert_eq!(dls[0].size_bytes, 20_000_000_000);
+    }
+
+    #[tokio::test]
     async fn cancels_radarr_queue_item_and_removes_empty_movie_shell() {
         let radarr = Arc::new(MockRadarr {
             queue: Mutex::new(vec![ArrQueueRecord {
                 id: 77,
+                download_id: None,
                 movie_id: Some(9),
                 series_id: None,
                 episode_id: None,
@@ -703,6 +922,7 @@ mod tests {
             jf,
             Some(radarr.clone()),
             None,
+            None,
             EventBus::default(),
         );
 
@@ -717,6 +937,7 @@ mod tests {
         let radarr = Arc::new(MockRadarr {
             queue: Mutex::new(vec![ArrQueueRecord {
                 id: 88,
+                download_id: None,
                 movie_id: Some(9),
                 series_id: None,
                 episode_id: None,
@@ -742,6 +963,7 @@ mod tests {
             Arc::new(MockTmdb),
             jf.clone(),
             Some(radarr.clone()),
+            None,
             None,
             bus,
         );

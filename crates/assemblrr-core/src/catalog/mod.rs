@@ -4,17 +4,19 @@ use std::sync::Arc;
 use assemblrr_protocol::{
     AvailabilityState, CastMember, CatalogHomeResponse, CatalogItem, CatalogRow,
     CatalogSearchResponse, DownloadProgress, EpisodeInfo, MediaType, MovieDetailResponse,
-    SeasonInfo, TvDetailResponse,
+    RequestDiagnostics, SeasonInfo, TvDetailResponse,
 };
 
 use crate::error::CoreResult;
-use crate::requests::{compute_percent, parse_eta_seconds, queue_record_is_importing};
+use crate::requests::{
+    compute_percent, map_qbit_state, parse_eta_seconds, queue_record_is_importing,
+};
 use crate::services::tmdb::{
     tmdb_backdrop_url, tmdb_poster_url, tmdb_profile_url, tmdb_still_url,
 };
 use crate::services::{
-    ArrQueueRecord, JellyfinClient, JellyfinLibraryItem, RadarrClient, RadarrMovie, SonarrClient,
-    SonarrSeries, TmdbClient, TmdbSummary,
+    ArrQueueRecord, JellyfinClient, JellyfinLibraryItem, QbitClient, QbitTorrentInfo, RadarrClient,
+    RadarrMovie, SonarrClient, SonarrSeries, TmdbClient, TmdbSummary,
 };
 
 pub struct CatalogEngine {
@@ -22,6 +24,7 @@ pub struct CatalogEngine {
     jellyfin: Arc<dyn JellyfinClient>,
     radarr: Option<Arc<dyn RadarrClient>>,
     sonarr: Option<Arc<dyn SonarrClient>>,
+    qbit: Option<Arc<dyn QbitClient>>,
 }
 
 struct LibrarySnapshot {
@@ -32,6 +35,7 @@ struct LibrarySnapshot {
     radarr_queue_by_tmdb: HashMap<u64, ArrQueueRecord>,
     sonarr_series_by_tvdb: HashMap<u64, SonarrSeries>,
     sonarr_queue_by_tvdb: HashMap<u64, ArrQueueRecord>,
+    qbit_by_hash: HashMap<String, QbitTorrentInfo>,
 }
 
 impl CatalogEngine {
@@ -40,12 +44,14 @@ impl CatalogEngine {
         jellyfin: Arc<dyn JellyfinClient>,
         radarr: Option<Arc<dyn RadarrClient>>,
         sonarr: Option<Arc<dyn SonarrClient>>,
+        qbit: Option<Arc<dyn QbitClient>>,
     ) -> Self {
         Self {
             tmdb,
             jellyfin,
             radarr,
             sonarr,
+            qbit,
         }
     }
 
@@ -58,6 +64,7 @@ impl CatalogEngine {
             radarr_queue_by_tmdb: HashMap::new(),
             sonarr_series_by_tvdb: HashMap::new(),
             sonarr_queue_by_tvdb: HashMap::new(),
+            qbit_by_hash: HashMap::new(),
         };
 
         if let Some(tok) = jf_token {
@@ -128,6 +135,14 @@ impl CatalogEngine {
                     if let Some(id) = tvdb {
                         snap.sonarr_queue_by_tvdb.insert(id, rec);
                     }
+                }
+            }
+        }
+
+        if let Some(qbit) = &self.qbit {
+            if let Ok(list) = qbit.list_torrents().await {
+                for t in list {
+                    snap.qbit_by_hash.insert(t.hash.to_ascii_lowercase(), t);
                 }
             }
         }
@@ -310,6 +325,10 @@ impl CatalogEngine {
         let (availability, jellyfin_id, resume_ticks, runtime_ticks, download) =
             resolve_movie_state(tmdb_id, &snap);
 
+        let diagnostics = self
+            .compute_movie_diagnostics(availability, snap.radarr_movies_by_tmdb.get(&tmdb_id))
+            .await;
+
         Ok(MovieDetailResponse {
             tmdb_id: detail.tmdb_id,
             title: detail.title,
@@ -335,6 +354,7 @@ impl CatalogEngine {
             resume_position_ticks: resume_ticks,
             runtime_ticks,
             download,
+            diagnostics,
         })
     }
 
@@ -375,7 +395,7 @@ impl CatalogEngine {
 
         let sonarr_series = tvdb_id.and_then(|id| snap.sonarr_series_by_tvdb.get(&id));
         let sonarr_queue = tvdb_id.and_then(|id| snap.sonarr_queue_by_tvdb.get(&id));
-        let download = sonarr_queue.map(|q| queue_to_progress("sonarr", q));
+        let download = sonarr_queue.map(|q| queue_to_progress("sonarr", q, &snap.qbit_by_hash));
 
         // Fetch TMDB episode lists for up to first 6 seasons (keeps detail response snappy)
         let mut seasons = Vec::with_capacity(detail.seasons.len());
@@ -497,6 +517,13 @@ impl CatalogEngine {
             AvailabilityState::NotInLibrary
         };
 
+        let any_season_requested = seasons
+            .iter()
+            .any(|s| s.availability == AvailabilityState::Requested);
+        let diagnostics = self
+            .compute_tv_diagnostics(overall_availability, any_season_requested)
+            .await;
+
         Ok(TvDetailResponse {
             tmdb_id: detail.tmdb_id,
             tvdb_id,
@@ -521,7 +548,268 @@ impl CatalogEngine {
             jellyfin_series_id: jf_series.map(|s| s.id.clone()),
             play_jellyfin_id,
             download,
+            diagnostics,
             seasons,
+        })
+    }
+
+    async fn compute_movie_diagnostics(
+        &self,
+        availability: AvailabilityState,
+        radarr_movie: Option<&RadarrMovie>,
+    ) -> Option<RequestDiagnostics> {
+        if !matches!(
+            availability,
+            AvailabilityState::Requested | AvailabilityState::NotInLibrary
+        ) {
+            return None;
+        }
+        let Some(radarr) = &self.radarr else {
+            return Some(RequestDiagnostics {
+                state: "blocked".to_string(),
+                summary: "Radarr is not configured yet — complete Stack Setup first.".to_string(),
+                warnings: vec!["Radarr API key missing".to_string()],
+                indexer_count: 0,
+                download_client_count: 0,
+                searching: false,
+                can_retry_search: false,
+            });
+        };
+
+        let (idx_res, dl_res, health_res, cmd_res) = tokio::join!(
+            radarr.indexer_count(),
+            radarr.download_client_count(),
+            radarr.get_health(),
+            radarr.active_commands(),
+        );
+        let indexer_count = idx_res.unwrap_or(0);
+        let download_client_count = dl_res.unwrap_or(0);
+        let health = health_res.unwrap_or_default();
+        let cmds = cmd_res.unwrap_or_default();
+
+        let mut warnings = Vec::new();
+        if indexer_count == 0 {
+            warnings.push(
+                "No indexers synced to Radarr — open Stack → Manage Indexers to add sources."
+                    .to_string(),
+            );
+        }
+        if download_client_count == 0 {
+            warnings.push(
+                "No download client wired in Radarr — re-run Stack Setup to wire qBittorrent."
+                    .to_string(),
+            );
+        }
+        for h in health {
+            if !warnings.iter().any(|w| w == &h.message) {
+                warnings.push(h.message);
+            }
+        }
+
+        if indexer_count == 0 || download_client_count == 0 {
+            let summary = match (indexer_count == 0, download_client_count == 0) {
+                (true, true) => {
+                    "Radarr has no indexers and no download client configured.".to_string()
+                }
+                (true, false) => {
+                    "No indexers configured — open Stack → Manage Indexers so Radarr can find releases."
+                        .to_string()
+                }
+                (false, true) => {
+                    "No download client configured in Radarr — run Stack Setup to wire qBittorrent."
+                        .to_string()
+                }
+                (false, false) => unreachable!(),
+            };
+            return Some(RequestDiagnostics {
+                state: "blocked".to_string(),
+                summary,
+                warnings,
+                indexer_count,
+                download_client_count,
+                searching: false,
+                can_retry_search: false,
+            });
+        }
+
+        // For NotInLibrary titles, only show diagnostics when the stack is actually blocked
+        if availability == AvailabilityState::NotInLibrary {
+            return None;
+        }
+
+        let searching = cmds.iter().any(|c| {
+            matches!(
+                c.name.as_str(),
+                "MoviesSearch" | "MissingMoviesSearch" | "CutoffUnmetMoviesSearch"
+            ) && matches!(
+                c.status.to_ascii_lowercase().as_str(),
+                "queued" | "started"
+            )
+        });
+        if searching {
+            return Some(RequestDiagnostics {
+                state: "searching".to_string(),
+                summary: format!(
+                    "Searching {indexer_count} indexer(s) via Radarr for a matching release…"
+                ),
+                warnings,
+                indexer_count,
+                download_client_count,
+                searching: true,
+                can_retry_search: false,
+            });
+        }
+
+        let unreleased = radarr_movie.is_some_and(|m| {
+            !m.is_available
+                || matches!(
+                    m.status.to_ascii_lowercase().as_str(),
+                    "announced" | "incinemas" | "tba"
+                )
+        });
+        if unreleased {
+            return Some(RequestDiagnostics {
+                state: "unreleased".to_string(),
+                summary: "Monitored — awaiting digital/Blu-ray release. Radarr will grab it automatically once available."
+                    .to_string(),
+                warnings,
+                indexer_count,
+                download_client_count,
+                searching: false,
+                can_retry_search: true,
+            });
+        }
+
+        Some(RequestDiagnostics {
+            state: "no_releases".to_string(),
+            summary: format!(
+                "Monitored across {indexer_count} indexer(s) — no matching release grabbed yet."
+            ),
+            warnings,
+            indexer_count,
+            download_client_count,
+            searching: false,
+            can_retry_search: true,
+        })
+    }
+
+    async fn compute_tv_diagnostics(
+        &self,
+        overall: AvailabilityState,
+        any_season_requested: bool,
+    ) -> Option<RequestDiagnostics> {
+        let should_check = matches!(
+            overall,
+            AvailabilityState::Requested | AvailabilityState::NotInLibrary
+        ) || any_season_requested;
+        if !should_check {
+            return None;
+        }
+        let Some(sonarr) = &self.sonarr else {
+            return Some(RequestDiagnostics {
+                state: "blocked".to_string(),
+                summary: "Sonarr is not configured yet — complete Stack Setup first.".to_string(),
+                warnings: vec!["Sonarr API key missing".to_string()],
+                indexer_count: 0,
+                download_client_count: 0,
+                searching: false,
+                can_retry_search: false,
+            });
+        };
+
+        let (idx_res, dl_res, health_res, cmd_res) = tokio::join!(
+            sonarr.indexer_count(),
+            sonarr.download_client_count(),
+            sonarr.get_health(),
+            sonarr.active_commands(),
+        );
+        let indexer_count = idx_res.unwrap_or(0);
+        let download_client_count = dl_res.unwrap_or(0);
+        let health = health_res.unwrap_or_default();
+        let cmds = cmd_res.unwrap_or_default();
+
+        let mut warnings = Vec::new();
+        if indexer_count == 0 {
+            warnings.push(
+                "No indexers synced to Sonarr — open Stack → Manage Indexers to add sources."
+                    .to_string(),
+            );
+        }
+        if download_client_count == 0 {
+            warnings.push(
+                "No download client wired in Sonarr — re-run Stack Setup to wire qBittorrent."
+                    .to_string(),
+            );
+        }
+        for h in health {
+            if !warnings.iter().any(|w| w == &h.message) {
+                warnings.push(h.message);
+            }
+        }
+
+        if indexer_count == 0 || download_client_count == 0 {
+            let summary = match (indexer_count == 0, download_client_count == 0) {
+                (true, true) => {
+                    "Sonarr has no indexers and no download client configured.".to_string()
+                }
+                (true, false) => {
+                    "No indexers configured — open Stack → Manage Indexers so Sonarr can find episodes."
+                        .to_string()
+                }
+                (false, true) => {
+                    "No download client configured in Sonarr — run Stack Setup to wire qBittorrent."
+                        .to_string()
+                }
+                (false, false) => unreachable!(),
+            };
+            return Some(RequestDiagnostics {
+                state: "blocked".to_string(),
+                summary,
+                warnings,
+                indexer_count,
+                download_client_count,
+                searching: false,
+                can_retry_search: false,
+            });
+        }
+
+        if overall == AvailabilityState::NotInLibrary && !any_season_requested {
+            return None;
+        }
+
+        let searching = cmds.iter().any(|c| {
+            matches!(
+                c.name.as_str(),
+                "SeriesSearch" | "SeasonSearch" | "EpisodeSearch" | "MissingEpisodeSearch"
+            ) && matches!(
+                c.status.to_ascii_lowercase().as_str(),
+                "queued" | "started"
+            )
+        });
+        if searching {
+            return Some(RequestDiagnostics {
+                state: "searching".to_string(),
+                summary: format!(
+                    "Searching {indexer_count} indexer(s) via Sonarr for monitored episodes…"
+                ),
+                warnings,
+                indexer_count,
+                download_client_count,
+                searching: true,
+                can_retry_search: false,
+            });
+        }
+
+        Some(RequestDiagnostics {
+            state: "no_releases".to_string(),
+            summary: format!(
+                "Monitored across {indexer_count} indexer(s) — no matching episode release grabbed yet."
+            ),
+            warnings,
+            indexer_count,
+            download_client_count,
+            searching: false,
+            can_retry_search: true,
         })
     }
 }
@@ -569,12 +857,13 @@ fn resolve_movie_state(
         );
     }
     if let Some(q) = snap.radarr_queue_by_tmdb.get(&tmdb_id) {
-        let state = if queue_record_is_importing(q) {
+        let dl = queue_to_progress("radarr", q, &snap.qbit_by_hash);
+        let state = if dl.status.eq_ignore_ascii_case("importing") {
             AvailabilityState::Importing
         } else {
             AvailabilityState::Downloading
         };
-        return (state, None, None, None, Some(queue_to_progress("radarr", q)));
+        return (state, None, None, None, Some(dl));
     }
     if let Some(rm) = snap.radarr_movies_by_tmdb.get(&tmdb_id) {
         if rm.has_file {
@@ -605,7 +894,7 @@ fn merge_summary(
                 let sonarr_s = tvdb.and_then(|id| snap.sonarr_series_by_tvdb.get(&id));
 
                 if let Some(j) = jf {
-                    let dl = sonarr_q.map(|q| queue_to_progress("sonarr", q));
+                    let dl = sonarr_q.map(|q| queue_to_progress("sonarr", q, &snap.qbit_by_hash));
                     (
                         AvailabilityState::Available,
                         Some(j.id.clone()),
@@ -614,12 +903,13 @@ fn merge_summary(
                         dl,
                     )
                 } else if let Some(q) = sonarr_q {
-                    let st = if queue_record_is_importing(q) {
+                    let dl = queue_to_progress("sonarr", q, &snap.qbit_by_hash);
+                    let st = if dl.status.eq_ignore_ascii_case("importing") {
                         AvailabilityState::Importing
                     } else {
                         AvailabilityState::Downloading
                     };
-                    (st, None, None, None, Some(queue_to_progress("sonarr", q)))
+                    (st, None, None, None, Some(dl))
                 } else if let Some(s) = sonarr_s {
                     let total_files: u32 = s.seasons.iter().map(|ss| ss.episode_file_count).sum();
                     let st = if total_files > 0 {
@@ -654,10 +944,37 @@ fn merge_summary(
     }
 }
 
-pub fn queue_to_progress(service: &str, rec: &ArrQueueRecord) -> DownloadProgress {
+pub fn queue_to_progress(
+    service: &str,
+    rec: &ArrQueueRecord,
+    qbit_by_hash: &HashMap<String, QbitTorrentInfo>,
+) -> DownloadProgress {
+    let arr_importing = queue_record_is_importing(rec);
+    let live_t = rec
+        .download_id
+        .as_deref()
+        .and_then(|id| qbit_by_hash.get(&id.to_ascii_lowercase()));
+
+    if let (Some(t), false) = (live_t, arr_importing) {
+        return DownloadProgress {
+            request_id: format!("{service}:{}", rec.id),
+            percent: ((t.progress.clamp(0.0, 1.0)) * 1000.0).round() / 10.0,
+            speed_bytes_per_sec: if t.dlspeed > 0 { Some(t.dlspeed) } else { None },
+            eta_seconds: t.eta,
+            status: map_qbit_state(&t.state).to_string(),
+            title: rec.title.clone(),
+            arr_queue_id: rec.id,
+            arr_service: service.to_string(),
+        };
+    }
+
     let pct = compute_percent(rec.size, rec.sizeleft);
-    let status = if queue_record_is_importing(rec) {
+    let status = if arr_importing {
         "importing".to_string()
+    } else if rec.tracked_download_state.as_deref() == Some("downloading")
+        && rec.status.eq_ignore_ascii_case("queued")
+    {
+        "downloading".to_string()
     } else {
         rec.status.to_ascii_lowercase()
     };
@@ -940,21 +1257,39 @@ mod tests {
         }
     }
 
-    struct FakeRadarr;
+    struct FakeRadarr {
+        movies: Vec<RadarrMovie>,
+        indexers: usize,
+        download_clients: usize,
+        commands: Vec<ArrCommand>,
+    }
+    impl Default for FakeRadarr {
+        fn default() -> Self {
+            Self {
+                movies: vec![RadarrMovie {
+                    id: 7,
+                    tmdb_id: 200,
+                    title: "Downloading Movie".into(),
+                    monitored: true,
+                    has_file: false,
+                    status: "released".into(),
+                    is_available: true,
+                }],
+                indexers: 3,
+                download_clients: 1,
+                commands: vec![],
+            }
+        }
+    }
     #[async_trait]
     impl RadarrClient for FakeRadarr {
         async fn list_movies(&self) -> CoreResult<Vec<RadarrMovie>> {
-            Ok(vec![RadarrMovie {
-                id: 7,
-                tmdb_id: 200,
-                title: "Downloading Movie".into(),
-                monitored: true,
-                has_file: false,
-            }])
+            Ok(self.movies.clone())
         }
         async fn get_queue(&self) -> CoreResult<Vec<ArrQueueRecord>> {
             Ok(vec![ArrQueueRecord {
                 id: 42,
+                download_id: None,
                 movie_id: Some(7),
                 series_id: None,
                 episode_id: None,
@@ -984,6 +1319,21 @@ mod tests {
             Ok(())
         }
         async fn check_health(&self) -> CoreResult<()> {
+            Ok(())
+        }
+        async fn get_health(&self) -> CoreResult<Vec<ArrHealthCheck>> {
+            Ok(vec![])
+        }
+        async fn indexer_count(&self) -> CoreResult<usize> {
+            Ok(self.indexers)
+        }
+        async fn download_client_count(&self) -> CoreResult<usize> {
+            Ok(self.download_clients)
+        }
+        async fn active_commands(&self) -> CoreResult<Vec<ArrCommand>> {
+            Ok(self.commands.clone())
+        }
+        async fn trigger_movie_search(&self, _: u64) -> CoreResult<()> {
             Ok(())
         }
     }
@@ -1046,6 +1396,21 @@ mod tests {
         async fn check_health(&self) -> CoreResult<()> {
             Ok(())
         }
+        async fn get_health(&self) -> CoreResult<Vec<ArrHealthCheck>> {
+            Ok(vec![])
+        }
+        async fn indexer_count(&self) -> CoreResult<usize> {
+            Ok(2)
+        }
+        async fn download_client_count(&self) -> CoreResult<usize> {
+            Ok(1)
+        }
+        async fn active_commands(&self) -> CoreResult<Vec<ArrCommand>> {
+            Ok(vec![])
+        }
+        async fn trigger_series_search(&self, _: u64) -> CoreResult<()> {
+            Ok(())
+        }
     }
 
     #[tokio::test]
@@ -1053,8 +1418,9 @@ mod tests {
         let engine = CatalogEngine::new(
             Arc::new(FakeTmdb),
             Arc::new(FakeJellyfin),
-            Some(Arc::new(FakeRadarr)),
+            Some(Arc::new(FakeRadarr::default())),
             Some(Arc::new(FakeSonarr)),
+            None,
         );
         let search = engine.search("movie", Some("tok")).await.unwrap();
         assert_eq!(search.results.len(), 3);
@@ -1083,8 +1449,9 @@ mod tests {
         let engine = CatalogEngine::new(
             Arc::new(FakeTmdb),
             Arc::new(FakeJellyfin),
-            Some(Arc::new(FakeRadarr)),
+            Some(Arc::new(FakeRadarr::default())),
             Some(Arc::new(FakeSonarr)),
+            None,
         );
         let tv = engine
             .tv_detail(50, Some("user1"), Some("tok"))
@@ -1098,5 +1465,117 @@ mod tests {
         assert_eq!(tv.seasons[0].available_count, 2);
         assert_eq!(tv.seasons[1].availability, AvailabilityState::Requested);
         assert_eq!(tv.seasons[1].available_count, 0);
+    }
+
+    #[tokio::test]
+    async fn movie_diagnostics_report_blocked_unreleased_searching_and_no_releases() {
+        // 1. Blocked when 0 indexers configured
+        let blocked_engine = CatalogEngine::new(
+            Arc::new(FakeTmdb),
+            Arc::new(FakeJellyfin),
+            Some(Arc::new(FakeRadarr {
+                movies: vec![RadarrMovie {
+                    id: 1,
+                    tmdb_id: 555,
+                    title: "Blocked Movie".into(),
+                    monitored: true,
+                    has_file: false,
+                    status: "released".into(),
+                    is_available: true,
+                }],
+                indexers: 0,
+                download_clients: 0,
+                commands: vec![],
+            })),
+            None,
+            None,
+        );
+        let d1 = blocked_engine.movie_detail(555, None).await.unwrap();
+        let diag1 = d1.diagnostics.unwrap();
+        assert_eq!(diag1.state, "blocked");
+        assert!(!diag1.searching);
+        assert!(!diag1.can_retry_search);
+        assert_eq!(diag1.indexer_count, 0);
+
+        // 2. Unreleased movie
+        let unreleased_engine = CatalogEngine::new(
+            Arc::new(FakeTmdb),
+            Arc::new(FakeJellyfin),
+            Some(Arc::new(FakeRadarr {
+                movies: vec![RadarrMovie {
+                    id: 2,
+                    tmdb_id: 556,
+                    title: "Upcoming".into(),
+                    monitored: true,
+                    has_file: false,
+                    status: "inCinemas".into(),
+                    is_available: false,
+                }],
+                indexers: 4,
+                download_clients: 1,
+                commands: vec![],
+            })),
+            None,
+            None,
+        );
+        let d2 = unreleased_engine.movie_detail(556, None).await.unwrap();
+        let diag2 = d2.diagnostics.unwrap();
+        assert_eq!(diag2.state, "unreleased");
+        assert!(!diag2.searching);
+
+        // 3. Actively searching
+        let searching_engine = CatalogEngine::new(
+            Arc::new(FakeTmdb),
+            Arc::new(FakeJellyfin),
+            Some(Arc::new(FakeRadarr {
+                movies: vec![RadarrMovie {
+                    id: 3,
+                    tmdb_id: 557,
+                    title: "Searching".into(),
+                    monitored: true,
+                    has_file: false,
+                    status: "released".into(),
+                    is_available: true,
+                }],
+                indexers: 4,
+                download_clients: 1,
+                commands: vec![ArrCommand {
+                    name: "MoviesSearch".into(),
+                    status: "started".into(),
+                }],
+            })),
+            None,
+            None,
+        );
+        let d3 = searching_engine.movie_detail(557, None).await.unwrap();
+        let diag3 = d3.diagnostics.unwrap();
+        assert_eq!(diag3.state, "searching");
+        assert!(diag3.searching);
+
+        // 4. Finished searching, no releases grabbed
+        let empty_engine = CatalogEngine::new(
+            Arc::new(FakeTmdb),
+            Arc::new(FakeJellyfin),
+            Some(Arc::new(FakeRadarr {
+                movies: vec![RadarrMovie {
+                    id: 4,
+                    tmdb_id: 558,
+                    title: "Rare Movie".into(),
+                    monitored: true,
+                    has_file: false,
+                    status: "released".into(),
+                    is_available: true,
+                }],
+                indexers: 4,
+                download_clients: 1,
+                commands: vec![],
+            })),
+            None,
+            None,
+        );
+        let d4 = empty_engine.movie_detail(558, None).await.unwrap();
+        let diag4 = d4.diagnostics.unwrap();
+        assert_eq!(diag4.state, "no_releases");
+        assert!(diag4.can_retry_search);
     }
 }

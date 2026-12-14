@@ -5,8 +5,9 @@ use assemblrr_protocol::{MediaSegment, PlaybackEventState};
 use async_trait::async_trait;
 use reqwest::Client;
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{json, Value};
 
+use crate::docker::DockerRunner;
 use crate::error::{CoreError, CoreResult};
 use crate::services::traits::{
     parse_provider_u64, JellyfinAuthSession, JellyfinChapter, JellyfinClient, JellyfinItemDetail,
@@ -80,11 +81,22 @@ impl ReqwestJellyfinClient {
 
     /// Completes first-boot Jellyfin 12.4+ startup wizard using the exact proven
     /// `GET /Startup/FirstUser` -> `POST /Startup/Configuration` -> `POST /Startup/User` ->
-    /// `POST /Startup/Complete` flow, then ensures Movies + TV Shows libraries and API key exist.
+    /// `POST /Startup/Complete` flow, then ensures Movies + TV Shows libraries, subtitle
+    /// preference, API key, and GPU hardware transcoding are configured.
+    ///
+    /// On reconfigure (when the wizard is already complete), if the new credentials return 401,
+    /// seamlessly authenticates via `prev_creds` or an existing valid admin `prev_api_key` to
+    /// update the Jellyfin user's credentials in place instead of failing.
+    #[allow(clippy::too_many_arguments)]
     pub async fn wire_initial_setup(
         &self,
         username: &str,
         password: &str,
+        prev_creds: Option<(&str, &str)>,
+        prev_api_key: Option<&str>,
+        subtitle_lang: &str,
+        gpu_transcoding: &str,
+        docker: &dyn DockerRunner,
     ) -> CoreResult<String> {
         let pub_info: RawPublicInfo = self.get_json("/System/Info/Public", None).await?;
         if !pub_info.startup_wizard_completed.unwrap_or(false) {
@@ -171,7 +183,9 @@ impl ReqwestJellyfinClient {
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
 
-        let session = self.authenticate_by_name(username, password).await?;
+        let session = self
+            .authenticate_or_sync_credentials(username, password, prev_creds, prev_api_key)
+            .await?;
         let auth = build_mediabrowser_header(Some(&session.access_token));
 
         let existing: Vec<RawVirtualFolder> = self
@@ -216,48 +230,459 @@ impl ReqwestJellyfinClient {
             }
         }
 
+        // Configure user subtitle preference (Always + ISO 639-2/T language)
+        let _ = self
+            .configure_subtitle_preference(&session.user_id, &session.access_token, subtitle_lang)
+            .await;
+
         // Reuse or create "assemblrr" API key
         let keys: RawAuthKeys = self
             .get_json("/Auth/Keys", Some(&session.access_token))
             .await
             .unwrap_or_default();
-        if let Some(existing_key) = keys
+        let api_key = if let Some(existing_key) = keys
             .items
             .iter()
             .find(|k| k.app_name.as_deref() == Some("assemblrr"))
             .and_then(|k| k.access_token.clone())
         {
-            return Ok(existing_key);
+            existing_key
+        } else {
+            let key_resp = self
+                .http
+                .post(format!("{}/Auth/Keys?app=assemblrr", self.base_url))
+                .header("Authorization", &auth)
+                .send()
+                .await
+                .map_err(|e| CoreError::Upstream {
+                    service: "jellyfin".to_string(),
+                    message: format!("create API key failed: {e}"),
+                })?;
+            if !key_resp.status().is_success() {
+                return Err(CoreError::Upstream {
+                    service: "jellyfin".to_string(),
+                    message: format!("create API key HTTP {}", key_resp.status()),
+                });
+            }
+
+            let keys_after: RawAuthKeys = self
+                .get_json("/Auth/Keys", Some(&session.access_token))
+                .await
+                .unwrap_or_default();
+            keys_after
+                .items
+                .into_iter()
+                .find(|k| k.app_name.as_deref() == Some("assemblrr"))
+                .and_then(|k| k.access_token)
+                .unwrap_or(session.access_token.clone())
+        };
+
+        // Configure GPU hardware transcoding for TV/mobile clients
+        let _ = self
+            .configure_gpu_transcoding(&session.access_token, gpu_transcoding, docker)
+            .await;
+
+        Ok(api_key)
+    }
+
+    async fn authenticate_or_sync_credentials(
+        &self,
+        username: &str,
+        password: &str,
+        prev_creds: Option<(&str, &str)>,
+        prev_api_key: Option<&str>,
+    ) -> CoreResult<JellyfinAuthSession> {
+        match self.authenticate_by_name(username, password).await {
+            Ok(session) => return Ok(session),
+            Err(CoreError::Unauthorized(_)) => {}
+            Err(other) => return Err(other),
         }
 
-        let key_resp = self
+        // Fallback 1: sign in with previous credentials and update password/username in place
+        if let Some((old_u, old_p)) = prev_creds {
+            if !old_u.is_empty() && (old_u != username || old_p != password) {
+                if let Ok(old_session) = self.authenticate_by_name(old_u, old_p).await {
+                    let _ = self
+                        .update_user_password(
+                            &old_session.user_id,
+                            &old_session.access_token,
+                            Some(old_p),
+                            password,
+                        )
+                        .await;
+                    if old_u != username {
+                        let _ = self
+                            .rename_user(&old_session.user_id, &old_session.access_token, username)
+                            .await;
+                    }
+                    if let Ok(updated) = self.authenticate_by_name(username, password).await {
+                        return Ok(updated);
+                    }
+                }
+            }
+        }
+
+        // Fallback 2: use previously issued admin API key to reset & set the desired password
+        if let Some(api_key) = prev_api_key.map(str::trim).filter(|k| !k.is_empty()) {
+            if let Ok(users) = self.get_json::<Vec<Value>>("/Users", Some(api_key)).await {
+                let target_user = users
+                    .iter()
+                    .find(|u| {
+                        u.get("Name")
+                            .and_then(|v| v.as_str())
+                            .map(|n| n.eq_ignore_ascii_case(username))
+                            .unwrap_or(false)
+                    })
+                    .or_else(|| {
+                        prev_creds.and_then(|(old_u, _)| {
+                            users.iter().find(|u| {
+                                u.get("Name")
+                                    .and_then(|v| v.as_str())
+                                    .map(|n| n.eq_ignore_ascii_case(old_u))
+                                    .unwrap_or(false)
+                            })
+                        })
+                    })
+                    .or_else(|| {
+                        users.iter().find(|u| {
+                            u.get("Policy")
+                                .and_then(|p| p.get("IsAdministrator"))
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false)
+                        })
+                    });
+
+                if let Some(uid) = target_user.and_then(|u| u.get("Id")).and_then(|v| v.as_str()) {
+                    let current_name = target_user
+                        .and_then(|u| u.get("Name"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(username);
+                    // Reset password via admin API key, then set the configured password
+                    let _ = self
+                        .http
+                        .post(format!("{}/Users/{uid}/Password", self.base_url))
+                        .header("Authorization", build_mediabrowser_header(Some(api_key)))
+                        .json(&json!({ "ResetPassword": true }))
+                        .send()
+                        .await;
+                    let _ = self
+                        .update_user_password(uid, api_key, Some(""), password)
+                        .await;
+                    if !current_name.eq_ignore_ascii_case(username) {
+                        let _ = self.rename_user(uid, api_key, username).await;
+                    }
+                    if let Ok(updated) = self.authenticate_by_name(username, password).await {
+                        return Ok(updated);
+                    }
+                }
+            }
+        }
+
+        Err(CoreError::Unauthorized(
+            "Invalid Jellyfin username or password".to_string(),
+        ))
+    }
+
+    async fn update_user_password(
+        &self,
+        user_id: &str,
+        token: &str,
+        current_pw: Option<&str>,
+        new_pw: &str,
+    ) -> CoreResult<()> {
+        let body = json!({
+            "CurrentPw": current_pw.unwrap_or(""),
+            "NewPw": new_pw,
+        });
+        let resp = self
             .http
-            .post(format!("{}/Auth/Keys?app=assemblrr", self.base_url))
-            .header("Authorization", &auth)
+            .post(format!("{}/Users/{user_id}/Password", self.base_url))
+            .header("Authorization", build_mediabrowser_header(Some(token)))
+            .json(&body)
             .send()
             .await
             .map_err(|e| CoreError::Upstream {
                 service: "jellyfin".to_string(),
-                message: format!("create API key failed: {e}"),
+                message: format!("password update failed: {e}"),
             })?;
-        if !key_resp.status().is_success() {
+        if !resp.status().is_success() {
             return Err(CoreError::Upstream {
                 service: "jellyfin".to_string(),
-                message: format!("create API key HTTP {}", key_resp.status()),
+                message: format!("password update HTTP {}", resp.status()),
             });
         }
+        Ok(())
+    }
 
-        let keys_after: RawAuthKeys = self
-            .get_json("/Auth/Keys", Some(&session.access_token))
+    async fn rename_user(&self, user_id: &str, token: &str, new_name: &str) -> CoreResult<()> {
+        let auth = build_mediabrowser_header(Some(token));
+        let enc = urlencoding::encode(new_name);
+        let r1 = self
+            .http
+            .post(format!("{}/Users/{user_id}/Name?name={enc}", self.base_url))
+            .header("Authorization", &auth)
+            .send()
+            .await;
+        if matches!(r1, Ok(r) if r.status().is_success()) {
+            return Ok(());
+        }
+        let mut user: Value = self.get_json(&format!("/Users/{user_id}"), Some(token)).await?;
+        if let Some(obj) = user.as_object_mut() {
+            obj.insert("Name".into(), json!(new_name));
+        }
+        let _ = self
+            .http
+            .post(format!("{}/Users/{user_id}", self.base_url))
+            .header("Authorization", &auth)
+            .json(&user)
+            .send()
+            .await;
+        Ok(())
+    }
+
+    pub async fn configure_subtitle_preference(
+        &self,
+        user_id: &str,
+        token: &str,
+        primary_lang: &str,
+    ) -> CoreResult<()> {
+        let user: Value = self.get_json(&format!("/Users/{user_id}"), Some(token)).await?;
+        let Some(mut cfg) = user.get("Configuration").cloned() else {
+            return Ok(());
+        };
+        let code3 = iso639_to_code3(primary_lang);
+        if let Some(obj) = cfg.as_object_mut() {
+            obj.insert("SubtitleMode".into(), json!("Always"));
+            obj.insert("SubtitleLanguagePreference".into(), json!(code3));
+        }
+        let resp = self
+            .http
+            .post(format!("{}/Users/{user_id}/Configuration", self.base_url))
+            .header("Authorization", build_mediabrowser_header(Some(token)))
+            .json(&cfg)
+            .send()
             .await
-            .unwrap_or_default();
-        let api_key = keys_after
-            .items
-            .into_iter()
-            .find(|k| k.app_name.as_deref() == Some("assemblrr"))
-            .and_then(|k| k.access_token)
-            .unwrap_or(session.access_token);
-        Ok(api_key)
+            .map_err(|e| CoreError::Upstream {
+                service: "jellyfin".to_string(),
+                message: format!("subtitle preference failed: {e}"),
+            })?;
+        if !resp.status().is_success() {
+            return Err(CoreError::Upstream {
+                service: "jellyfin".to_string(),
+                message: format!("subtitle preference HTTP {}", resp.status()),
+            });
+        }
+        Ok(())
+    }
+
+    pub async fn configure_gpu_transcoding(
+        &self,
+        token: &str,
+        gpu_mode: &str,
+        docker: &dyn DockerRunner,
+    ) -> CoreResult<()> {
+        let mode = gpu_mode.trim().to_ascii_lowercase();
+        let mut current: Value = self
+            .get_json("/System/Configuration/encoding", Some(token))
+            .await?;
+
+        let render_dev = detect_render_device();
+        let vainfo_caps = if matches!(mode.as_str(), "amd" | "vaapi" | "intel" | "qsv") {
+            docker
+                .exec_in_container(
+                    "jellyfin",
+                    &[
+                        "/usr/lib/jellyfin-ffmpeg/vainfo",
+                        "--display",
+                        "drm",
+                        "--device",
+                        &render_dev,
+                    ],
+                )
+                .await
+                .ok()
+                .and_then(|out| parse_vainfo_caps(&out))
+        } else {
+            None
+        };
+
+        if let Some(obj) = current.as_object_mut() {
+            match mode.as_str() {
+                "amd" | "vaapi" => {
+                    obj.insert("HardwareAccelerationType".into(), json!("vaapi"));
+                    obj.insert("VaapiDevice".into(), json!(render_dev));
+                    obj.insert("EnableHardwareEncoding".into(), json!(true));
+                    apply_caps(obj, vainfo_caps.as_ref());
+                }
+                "intel" | "qsv" => {
+                    obj.insert("HardwareAccelerationType".into(), json!("qsv"));
+                    obj.insert("QsvDevice".into(), json!(render_dev));
+                    obj.insert("VaapiDevice".into(), json!(render_dev));
+                    obj.insert("EnableHardwareEncoding".into(), json!(true));
+                    apply_caps(obj, vainfo_caps.as_ref());
+                }
+                "nvidia" | "nvenc" => {
+                    obj.insert("HardwareAccelerationType".into(), json!("nvenc"));
+                    obj.insert("EnableHardwareEncoding".into(), json!(true));
+                    apply_caps(obj, None);
+                }
+                _ => {
+                    obj.insert("HardwareAccelerationType".into(), json!("none"));
+                    obj.insert("EnableHardwareEncoding".into(), json!(false));
+                }
+            }
+        }
+
+        let resp = self
+            .http
+            .post(format!("{}/System/Configuration/encoding", self.base_url))
+            .header("Authorization", build_mediabrowser_header(Some(token)))
+            .json(&current)
+            .send()
+            .await
+            .map_err(|e| CoreError::Upstream {
+                service: "jellyfin".to_string(),
+                message: format!("GPU encoding update failed: {e}"),
+            })?;
+        if !resp.status().is_success() {
+            return Err(CoreError::Upstream {
+                service: "jellyfin".to_string(),
+                message: format!("GPU encoding HTTP {}", resp.status()),
+            });
+        }
+        Ok(())
+    }
+}
+
+struct VainfoCaps {
+    decode: Vec<String>,
+    hevc10: bool,
+    vp9_10: bool,
+    hevc_enc: bool,
+    av1_enc: bool,
+}
+
+fn apply_caps(obj: &mut serde_json::Map<String, Value>, caps: Option<&VainfoCaps>) {
+    if let Some(c) = caps {
+        obj.insert("HardwareDecodingCodecs".into(), json!(c.decode));
+        obj.insert("EnableDecodingColorDepth10Hevc".into(), json!(c.hevc10));
+        obj.insert("EnableDecodingColorDepth10Vp9".into(), json!(c.vp9_10));
+        obj.insert("AllowHevcEncoding".into(), json!(c.hevc_enc));
+        obj.insert("AllowAv1Encoding".into(), json!(c.av1_enc));
+    } else {
+        obj.insert(
+            "HardwareDecodingCodecs".into(),
+            json!(["h264", "hevc", "vp9", "av1"]),
+        );
+        obj.insert("EnableDecodingColorDepth10Hevc".into(), json!(true));
+        obj.insert("EnableDecodingColorDepth10Vp9".into(), json!(true));
+        obj.insert("AllowHevcEncoding".into(), json!(true));
+        obj.insert("AllowAv1Encoding".into(), json!(false));
+    }
+}
+
+fn detect_render_device() -> String {
+    let default = "/dev/dri/renderD128";
+    if std::path::Path::new(default).exists() {
+        return default.to_string();
+    }
+    if let Ok(rd) = std::fs::read_dir("/dev/dri") {
+        let mut cands: Vec<String> = rd
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|n| n.starts_with("renderD"))
+            .map(|n| format!("/dev/dri/{n}"))
+            .collect();
+        cands.sort();
+        if let Some(first) = cands.into_iter().next() {
+            return first;
+        }
+    }
+    default.to_string()
+}
+
+fn parse_vainfo_caps(text: &str) -> Option<VainfoCaps> {
+    let mut dec_flags = [false; 7];
+    let order = ["h264", "hevc", "mpeg2video", "vc1", "vp8", "vp9", "av1"];
+    let mut hevc10 = false;
+    let mut vp9_10 = false;
+    let mut hevc_enc = false;
+    let mut av1_enc = false;
+
+    for line in text.lines() {
+        let Some((lhs, rhs)) = line.split_once(':') else {
+            continue;
+        };
+        let p = lhs.trim();
+        let e = rhs.trim();
+        if e == "VAEntrypointVLD" {
+            if p.starts_with("VAProfileH264") {
+                dec_flags[0] = true;
+            } else if p == "VAProfileHEVCMain" {
+                dec_flags[1] = true;
+            } else if p == "VAProfileHEVCMain10" {
+                dec_flags[1] = true;
+                hevc10 = true;
+            } else if p.starts_with("VAProfileMPEG2") {
+                dec_flags[2] = true;
+            } else if p.starts_with("VAProfileVC1") {
+                dec_flags[3] = true;
+            } else if p.starts_with("VAProfileVP8") {
+                dec_flags[4] = true;
+            } else if p == "VAProfileVP9Profile0" {
+                dec_flags[5] = true;
+            } else if p == "VAProfileVP9Profile2" {
+                dec_flags[5] = true;
+                vp9_10 = true;
+            } else if p == "VAProfileAV1Profile0" {
+                dec_flags[6] = true;
+            }
+        } else if e.starts_with("VAEntrypointEnc") {
+            if p == "VAProfileHEVCMain" || p == "VAProfileHEVCMain10" {
+                hevc_enc = true;
+            } else if p == "VAProfileAV1Profile0" {
+                av1_enc = true;
+            }
+        }
+    }
+
+    let decode: Vec<String> = order
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| dec_flags[*i])
+        .map(|(_, c)| (*c).to_string())
+        .collect();
+    if decode.is_empty() {
+        None
+    } else {
+        Some(VainfoCaps {
+            decode,
+            hevc10,
+            vp9_10,
+            hevc_enc,
+            av1_enc,
+        })
+    }
+}
+
+pub fn iso639_to_code3(code: &str) -> &'static str {
+    match code.trim().to_ascii_lowercase().as_str() {
+        "en" | "eng" => "eng",
+        "el" | "ell" | "gre" => "ell",
+        "es" | "spa" => "spa",
+        "fr" | "fra" | "fre" => "fra",
+        "de" | "deu" | "ger" => "deu",
+        "it" | "ita" => "ita",
+        "pt" | "por" => "por",
+        "ja" | "jpn" => "jpn",
+        "ko" | "kor" => "kor",
+        "nl" | "nld" | "dut" => "nld",
+        "pl" | "pol" => "pol",
+        "tr" | "tur" => "tur",
+        "ar" | "ara" => "ara",
+        "ru" | "rus" => "rus",
+        "zh" | "zho" | "chi" => "zho",
+        _ => "eng",
     }
 }
 

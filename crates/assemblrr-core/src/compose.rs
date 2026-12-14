@@ -175,8 +175,12 @@ mod tests {
             },
             media: MediaConfig {
                 quality_tier: "4k".to_string(),
+                quality_source: "bluray".to_string(),
                 gpu_transcoding: "amd".to_string(),
                 subtitle_language: "en".to_string(),
+                subtitle_languages: vec!["en".to_string()],
+                subtitle_providers: vec![],
+                selected_indexers: vec![],
             },
             vpn: VpnConfig::default(),
             features: FeaturesConfig::default(),

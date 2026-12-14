@@ -91,7 +91,26 @@ pub fn validate_answers(
                             }
                         }
                     }
-                    FieldType::Toggle | FieldType::MultiSelect => {}
+                    FieldType::MultiSelect => {
+                        if let Some(arr) = v.as_array() {
+                            if !field.options.is_empty() {
+                                for item in arr {
+                                    if let Some(s) = item.as_str() {
+                                        if !field.options.iter().any(|o| o.value == s) {
+                                            errors.push(FieldValidationError {
+                                                field_id: field.id.clone(),
+                                                message: format!(
+                                                    "Invalid option '{}' for {}",
+                                                    s, field.label
+                                                ),
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    FieldType::Toggle => {}
                 }
             }
         }
@@ -124,7 +143,7 @@ mod tests {
     }
 
     #[test]
-    fn skips_vpn_fields_when_vpn_disabled() {
+    fn skips_vpn_fields_when_disabled() {
         let schema = test_schema();
         let mut answers = SetupAnswers::default();
         answers.values.insert("auth_username".into(), json!("alex"));
@@ -137,15 +156,32 @@ mod tests {
             .insert("media_dir".into(), json!("/data/media"));
         answers
             .values
-            .insert("install_dir".into(), json!("/home/alex/assemblrr"));
+            .insert("install_dir".into(), json!("/home/alex/naelu"));
         answers.values.insert("quality_tier".into(), json!("4k"));
         answers
             .values
+            .insert("quality_source".into(), json!("bluray"));
+        answers
+            .values
             .insert("gpu_transcoding".into(), json!("amd"));
+        answers
+            .values
+            .insert("subtitle_languages".into(), json!(["en", "el"]));
         answers.values.insert("vpn_enabled".into(), json!(false));
 
         let errs = validate_answers(&schema, &answers, None);
         assert!(errs.is_empty(), "expected no errors, got: {errs:?}");
+    }
+
+    #[test]
+    fn requires_at_least_one_subtitle_language() {
+        let schema = test_schema();
+        let mut answers = SetupAnswers::default();
+        answers.values.insert("subtitle_languages".into(), json!([]));
+
+        let errs = validate_answers(&schema, &answers, Some("subtitles"));
+        let ids: Vec<&str> = errs.iter().map(|e| e.field_id.as_str()).collect();
+        assert!(ids.contains(&"subtitle_languages"));
     }
 
     #[test]
@@ -172,13 +208,16 @@ mod tests {
         answers.values.insert("quality_tier".into(), json!("8k_fake"));
         answers
             .values
+            .insert("quality_source".into(), json!("bluray"));
+        answers
+            .values
             .insert("gpu_transcoding".into(), json!("amd"));
         answers
             .values
             .insert("media_dir".into(), json!("/home/../etc"));
         answers
             .values
-            .insert("install_dir".into(), json!("/home/u/assemblrr"));
+            .insert("install_dir".into(), json!("/home/u/naelu"));
 
         let q_errs = validate_answers(&schema, &answers, Some("quality"));
         assert_eq!(q_errs.len(), 1);

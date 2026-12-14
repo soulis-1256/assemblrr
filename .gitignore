@@ -5,3 +5,6 @@ Cargo.lock
 config.toml
 secrets/
 .DS_Store
+__pycache__/
+*.pyc
+GEMINI.md
