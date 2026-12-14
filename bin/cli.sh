@@ -701,6 +701,50 @@ _run_live_compose_action() {
     "$@"
 }
 
+# Re-run Sonarr/Radarr health checks after start/restart so transient boot-race
+# download-client errors (e.g., qBittorrent waiting on Gluetun) clear automatically.
+_refresh_arr_health() {
+    local install_dir="${INSTALL_DIR:-}"
+    [ -n "$install_dir" ] || return 0
+    local curl_bin="${ASSEMBLRR_CURL_BIN:-curl}"
+    command -v "$curl_bin" >/dev/null 2>&1 || return 0
+
+    local want_sonarr=0 want_radarr=0
+    if [ "$#" -eq 0 ]; then
+        want_sonarr=1
+        want_radarr=1
+    else
+        local t
+        for t in "$@"; do
+            case "$t" in
+                sonarr) want_sonarr=1 ;;
+                radarr) want_radarr=1 ;;
+                qbittorrent|gluetun|sabnzbd)
+                    want_sonarr=1
+                    want_radarr=1
+                    ;;
+            esac
+        done
+    fi
+
+    local host="${API_HOST:-127.0.0.1}"
+    [ "$host" = "0.0.0.0" ] && host="127.0.0.1"
+    local entry svc port want cfg key
+    for entry in "sonarr:8989:${want_sonarr}" "radarr:7878:${want_radarr}"; do
+        IFS=':' read -r svc port want <<< "$entry"
+        [ "$want" = "1" ] || continue
+        cfg="${install_dir}/config/${svc}/config.xml"
+        [ -f "$cfg" ] || continue
+        key=$(sed -n 's/.*<ApiKey>\(.*\)<\/ApiKey>.*/\1/p' "$cfg" 2>/dev/null | head -1 | tr -d '\r')
+        [ -n "$key" ] || continue
+        "$curl_bin" -sf --connect-timeout 2 --max-time 5 \
+            -X POST -H "X-Api-Key: ${key}" -H "Content-Type: application/json" \
+            -d '{"name":"CheckHealth"}' \
+            "http://${host}:${port}/api/v3/command" >/dev/null 2>&1 || true
+    done
+    return 0
+}
+
 start_app() {
     local _puid _pgid
     if [ -d "$INSTALL_DIR/compose" ] && type prepare_install_dirs >/dev/null 2>&1; then
@@ -715,6 +759,7 @@ start_app() {
             log_error "Failed to start $*"
         }
         wait_for_services "$@" || true
+        _refresh_arr_health "$@" || true
         log_success "Service(s) started: $*"
     elif [ "${#COMPOSE_ARGS[@]}" -gt 0 ] && type compose_up_stack >/dev/null 2>&1; then
         ASSEMBLRR_LIVE_TARGETS="" ASSEMBLRR_LIVE_SERVICES=1 ASSEMBLRR_LIVE_KEEP=1 compose_up_stack "default" || {
@@ -723,12 +768,14 @@ start_app() {
             log_error "Failed to start services"
         }
         wait_for_services || true
+        _refresh_arr_health || true
     else
         ASSEMBLRR_LIVE_TARGETS="" _run_live_compose_action "Starting services" "${DC[@]}" up -d --remove-orphans || {
             ASSEMBLRR_LIVE_START_TS=""
             log_error "Failed to start services"
         }
         wait_for_services || true
+        _refresh_arr_health || true
     fi
     ASSEMBLRR_LIVE_START_TS=""
     ASSEMBLRR_LIVE_TARGETS=""
@@ -747,6 +794,7 @@ restart_app() {
         log_error "Failed to restart services"
     }
     wait_for_services "$@" || true
+    _refresh_arr_health "$@" || true
     ASSEMBLRR_LIVE_START_TS=""
     ASSEMBLRR_LIVE_TARGETS=""
     if [ "$#" -eq 0 ]; then

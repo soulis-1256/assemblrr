@@ -56,11 +56,15 @@ services:
     labels:
       - "deunhealth.restart.on.unhealthy=true"
     healthcheck:
-      test: ["CMD-SHELL", "wget -qO /dev/null http://127.0.0.1:9999/v1/healthcheck || exit 1"]
+      test:
+        [
+          "CMD-SHELL",
+          "curl -sf --max-time 2 http://127.0.0.1:9999/v1/healthcheck >/dev/null && curl -sf --max-time 2 http://127.0.0.1:8081 >/dev/null",
+        ]
       interval: 30s
-      timeout: 3s
+      timeout: 5s
       retries: 2
-      start_period: 10s
+      start_period: 20s
       start_interval: 2s
     restart: unless-stopped
 

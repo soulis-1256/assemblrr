@@ -356,4 +356,44 @@ assert_contains "$backup_fn" 'chown "$2:$3" "/backup/$1"' "backup_app chowns arc
 # shellcheck disable=SC2016
 assert_contains "$backup_fn" 'chmod 600 "/backup/$1"' "backup_app sets 0600 inside container before host mv"
 
+test_suite "_refresh_arr_health triggers CheckHealth on Sonarr and Radarr"
+arr_inst="$tmp/arr-health-inst"
+arr_calls="$tmp/arr-health-calls"
+arr_curl="$tmp/arr-fake-curl"
+mkdir -p "$arr_inst/config/sonarr" "$arr_inst/config/radarr"
+printf '<Config><ApiKey>sonarr-key-123</ApiKey></Config>\n' > "$arr_inst/config/sonarr/config.xml"
+printf '<Config><ApiKey>radarr-key-456</ApiKey></Config>\n' > "$arr_inst/config/radarr/config.xml"
+cat >"$arr_curl" <<EOF
+#!/bin/bash
+printf '%s\n' "\$*" >> "$arr_calls"
+exit 0
+EOF
+chmod +x "$arr_curl"
+
+: >"$arr_calls"
+INSTALL_DIR="$arr_inst" API_HOST="0.0.0.0" ASSEMBLRR_CURL_BIN="$arr_curl" _refresh_arr_health
+arr_log=$(cat "$arr_calls")
+assert_contains "$arr_log" "X-Api-Key: sonarr-key-123" "full refresh authenticates to Sonarr"
+assert_contains "$arr_log" "http://127.0.0.1:8989/api/v3/command" "full refresh posts CheckHealth to Sonarr (0.0.0.0 normalized)"
+assert_contains "$arr_log" "X-Api-Key: radarr-key-456" "full refresh authenticates to Radarr"
+assert_contains "$arr_log" "http://127.0.0.1:7878/api/v3/command" "full refresh posts CheckHealth to Radarr"
+assert_contains "$arr_log" '{"name":"CheckHealth"}' "posts CheckHealth command payload"
+
+: >"$arr_calls"
+INSTALL_DIR="$arr_inst" API_HOST="127.0.0.1" ASSEMBLRR_CURL_BIN="$arr_curl" _refresh_arr_health qbittorrent
+assert_eq "2" "$(wc -l < "$arr_calls")" "qbittorrent target refreshes both Sonarr and Radarr"
+
+: >"$arr_calls"
+INSTALL_DIR="$arr_inst" API_HOST="127.0.0.1" ASSEMBLRR_CURL_BIN="$arr_curl" _refresh_arr_health sonarr
+assert_eq "1" "$(wc -l < "$arr_calls")" "sonarr target refreshes only Sonarr"
+assert_contains "$(cat "$arr_calls")" "http://127.0.0.1:8989/api/v3/command" "sonarr target hits port 8989"
+
+: >"$arr_calls"
+INSTALL_DIR="$arr_inst" API_HOST="127.0.0.1" ASSEMBLRR_CURL_BIN="$arr_curl" _refresh_arr_health bazarr
+assert_eq "0" "$(wc -l < "$arr_calls")" "unrelated target (bazarr) skips Arr health refresh"
+
+rc_miss=0
+INSTALL_DIR="$tmp/nonexistent-dir" ASSEMBLRR_CURL_BIN="/bin/false" _refresh_arr_health || rc_miss=$?
+assert_eq "0" "$rc_miss" "missing configs and failing curl never break start/restart"
+
 test_summary
