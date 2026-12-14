@@ -1,0 +1,159 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use assemblrr_core::catalog::CatalogEngine;
+use assemblrr_core::compose::compose_file_paths;
+use assemblrr_core::config::{resolve_tmdb_token_global, Config, EndpointsConfig};
+use assemblrr_core::docker::{expected_services, ContainerPsRow, DockerRunner};
+use assemblrr_core::events::EventBus;
+use assemblrr_core::playback::PlaybackEngine;
+use assemblrr_core::requests::RequestEngine;
+use assemblrr_core::services::{
+    JellyfinClient, RadarrClient, ReqwestJellyfinClient, ReqwestRadarrClient, ReqwestSonarrClient,
+    ReqwestTmdbClient, SonarrClient, TmdbClient,
+};
+use tokio::sync::{Mutex, RwLock};
+
+pub struct RuntimeClients {
+    pub tmdb: Arc<dyn TmdbClient>,
+    pub jellyfin: Arc<dyn JellyfinClient>,
+    pub radarr: Option<Arc<dyn RadarrClient>>,
+    pub sonarr: Option<Arc<dyn SonarrClient>>,
+    pub request_engine: Arc<RequestEngine>,
+}
+
+pub struct AppState {
+    pub port: u16,
+    pub daemon_token: String,
+    pub config_path: PathBuf,
+    pub config: RwLock<Option<Config>>,
+    pub docker: Arc<dyn DockerRunner>,
+    pub events: EventBus,
+    pub setup_lock: Arc<Mutex<()>>,
+    pub clients: RwLock<RuntimeClients>,
+}
+
+impl AppState {
+    pub fn new(
+        port: u16,
+        daemon_token: String,
+        config_path: PathBuf,
+        initial_cfg: Option<Config>,
+        docker: Arc<dyn DockerRunner>,
+        events: EventBus,
+    ) -> Self {
+        let runtime = build_runtime_clients(initial_cfg.as_ref(), &config_path, events.clone());
+        Self {
+            port,
+            daemon_token,
+            config_path,
+            config: RwLock::new(initial_cfg),
+            docker,
+            events,
+            setup_lock: Arc::new(Mutex::new(())),
+            clients: RwLock::new(runtime),
+        }
+    }
+
+    pub async fn current_config(&self) -> Option<Config> {
+        self.config.read().await.clone()
+    }
+
+    pub async fn reload_config(&self, cfg: Config) {
+        let runtime = build_runtime_clients(Some(&cfg), &self.config_path, self.events.clone());
+        *self.config.write().await = Some(cfg);
+        *self.clients.write().await = runtime;
+    }
+
+    pub async fn jellyfin_client(&self) -> Arc<dyn JellyfinClient> {
+        self.clients.read().await.jellyfin.clone()
+    }
+
+    pub async fn catalog_engine(&self) -> CatalogEngine {
+        let guard = self.clients.read().await;
+        CatalogEngine::new(
+            guard.tmdb.clone(),
+            guard.jellyfin.clone(),
+            guard.radarr.clone(),
+            guard.sonarr.clone(),
+        )
+    }
+
+    pub async fn playback_engine(&self) -> PlaybackEngine {
+        let jf = self.jellyfin_client().await;
+        PlaybackEngine::new(jf)
+    }
+
+    pub async fn request_engine_and_jf_key(&self) -> (Arc<RequestEngine>, Option<String>) {
+        let engine = self.clients.read().await.request_engine.clone();
+        let jf_key = self
+            .config
+            .read()
+            .await
+            .as_ref()
+            .and_then(|c| c.read_jellyfin_api_key());
+        (engine, jf_key)
+    }
+
+    pub async fn query_stack_rows(&self, cfg: Option<&Config>) -> Vec<ContainerPsRow> {
+        if let Some(c) = cfg {
+            let files = compose_file_paths(c);
+            if !files.is_empty() && files.iter().all(|f| f.exists()) {
+                if let Ok(rows) = self.docker.compose_ps(&c.paths.install_dir, &files).await {
+                    if !rows.is_empty() {
+                        return rows;
+                    }
+                }
+            }
+        }
+        let known_names: Vec<String> = expected_services(cfg)
+            .into_iter()
+            .map(|(id, _, _)| id.to_string())
+            .collect();
+        self.docker
+            .list_known_containers(&known_names)
+            .await
+            .unwrap_or_default()
+    }
+}
+
+fn build_runtime_clients(
+    cfg: Option<&Config>,
+    config_path: &std::path::Path,
+    events: EventBus,
+) -> RuntimeClients {
+    let endpoints: EndpointsConfig = cfg
+        .map(|c| c.endpoints.clone())
+        .unwrap_or_default();
+
+    let tmdb_token = cfg
+        .and_then(|c| c.resolve_tmdb_token(config_path))
+        .or_else(|| resolve_tmdb_token_global(None, config_path.parent()));
+
+    let tmdb: Arc<dyn TmdbClient> = Arc::new(ReqwestTmdbClient::new(tmdb_token));
+    let jellyfin: Arc<dyn JellyfinClient> = Arc::new(ReqwestJellyfinClient::new(&endpoints.jellyfin_url));
+
+    let radarr_key = cfg.and_then(|c| c.read_arr_api_key("radarr"));
+    let radarr: Option<Arc<dyn RadarrClient>> = radarr_key
+        .map(|k| Arc::new(ReqwestRadarrClient::new(&endpoints.radarr_url, Some(k))) as Arc<dyn RadarrClient>);
+
+    let sonarr_key = cfg.and_then(|c| c.read_arr_api_key("sonarr"));
+    let sonarr: Option<Arc<dyn SonarrClient>> = sonarr_key
+        .map(|k| Arc::new(ReqwestSonarrClient::new(&endpoints.sonarr_url, Some(k))) as Arc<dyn SonarrClient>);
+
+    let request_engine = Arc::new(RequestEngine::new(
+        tmdb.clone(),
+        jellyfin.clone(),
+        radarr.clone(),
+        sonarr.clone(),
+        events,
+    ));
+
+    RuntimeClients {
+        tmdb,
+        jellyfin,
+        radarr,
+        sonarr,
+        request_engine,
+    }
+}

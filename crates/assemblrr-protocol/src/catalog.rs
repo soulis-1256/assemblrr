@@ -1,0 +1,198 @@
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaType {
+    Movie,
+    Tv,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AvailabilityState {
+    NotInLibrary,
+    Requested,
+    Downloading,
+    Importing,
+    PartiallyAvailable,
+    Available,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DownloadProgress {
+    pub request_id: String,
+    pub percent: f64,
+    pub speed_bytes_per_sec: Option<u64>,
+    pub eta_seconds: Option<u64>,
+    pub status: String,
+    pub title: String,
+    pub arr_queue_id: u64,
+    pub arr_service: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CatalogItem {
+    pub media_type: MediaType,
+    pub tmdb_id: u64,
+    pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subtitle: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub overview: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub year: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rating: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub poster_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backdrop_url: Option<String>,
+    pub availability: AvailabilityState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub jellyfin_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resume_position_ticks: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub runtime_ticks: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub download: Option<DownloadProgress>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CatalogRow {
+    pub id: String,
+    pub title: String,
+    pub items: Vec<CatalogItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CatalogHomeResponse {
+    pub hero: Option<CatalogItem>,
+    pub rows: Vec<CatalogRow>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CatalogSearchResponse {
+    pub query: String,
+    pub results: Vec<CatalogItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CastMember {
+    pub name: String,
+    pub character: Option<String>,
+    pub profile_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct MovieDetailResponse {
+    pub tmdb_id: u64,
+    pub title: String,
+    pub tagline: Option<String>,
+    pub overview: String,
+    pub year: Option<u16>,
+    pub runtime_minutes: Option<u32>,
+    pub rating: Option<f64>,
+    pub genres: Vec<String>,
+    pub poster_url: Option<String>,
+    pub backdrop_url: Option<String>,
+    pub cast: Vec<CastMember>,
+    pub availability: AvailabilityState,
+    pub jellyfin_id: Option<String>,
+    pub resume_position_ticks: Option<u64>,
+    pub runtime_ticks: Option<u64>,
+    pub download: Option<DownloadProgress>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct EpisodeInfo {
+    pub season_number: u32,
+    pub episode_number: u32,
+    pub title: String,
+    pub overview: Option<String>,
+    pub still_url: Option<String>,
+    pub availability: AvailabilityState,
+    pub jellyfin_id: Option<String>,
+    pub resume_position_ticks: Option<u64>,
+    pub runtime_ticks: Option<u64>,
+    pub download: Option<DownloadProgress>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SeasonInfo {
+    pub season_number: u32,
+    pub name: String,
+    pub episode_count: u32,
+    pub available_count: u32,
+    pub monitored: bool,
+    pub availability: AvailabilityState,
+    pub poster_url: Option<String>,
+    pub episodes: Vec<EpisodeInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TvDetailResponse {
+    pub tmdb_id: u64,
+    pub tvdb_id: Option<u64>,
+    pub title: String,
+    pub tagline: Option<String>,
+    pub overview: String,
+    pub year: Option<u16>,
+    pub rating: Option<f64>,
+    pub genres: Vec<String>,
+    pub poster_url: Option<String>,
+    pub backdrop_url: Option<String>,
+    pub cast: Vec<CastMember>,
+    pub availability: AvailabilityState,
+    pub jellyfin_series_id: Option<String>,
+    pub play_jellyfin_id: Option<String>,
+    pub download: Option<DownloadProgress>,
+    pub seasons: Vec<SeasonInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CreateRequestPayload {
+    pub media_type: MediaType,
+    pub tmdb_id: u64,
+    #[serde(default)]
+    pub seasons: Option<Vec<u32>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CreateRequestResponse {
+    pub request_id: String,
+    pub media_type: MediaType,
+    pub tmdb_id: u64,
+    pub status: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DownloadItem {
+    pub request_id: String,
+    pub arr_service: String,
+    pub arr_queue_id: u64,
+    pub media_type: MediaType,
+    pub tmdb_id: Option<u64>,
+    pub tvdb_id: Option<u64>,
+    pub title: String,
+    pub release_title: String,
+    pub status: String,
+    pub percent: f64,
+    pub size_bytes: u64,
+    pub size_left_bytes: u64,
+    pub speed_bytes_per_sec: Option<u64>,
+    pub eta_seconds: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DownloadsResponse {
+    pub downloads: Vec<DownloadItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CancelRequestResponse {
+    pub request_id: String,
+    pub cancelled: bool,
+    pub message: String,
+}

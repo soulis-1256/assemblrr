@@ -1,6 +1,4 @@
 # Overlay: VPN via Gluetun — routes qBittorrent through VPN
-# Usage: docker compose -f base.yaml -f vpn.yaml up -d
-
 services:
   gluetun:
     image: qmcgaw/gluetun:v3.41.3
@@ -10,11 +8,11 @@ services:
     devices:
       - /dev/net/tun:/dev/net/tun
     ports:
-      - 8888:8888/tcp # HTTP proxy
-      - 8388:8388/tcp # Shadowsocks
-      - 8388:8388/udp # Shadowsocks
-      - 8003:8000/tcp # Admin
-      - 8081:8081/tcp # qBittorrent via VPN
+      - 8888:8888/tcp
+      - 8388:8388/tcp
+      - 8388:8388/udp
+      - 8003:8000/tcp
+      - 8081:8081/tcp
     secrets:
       - openvpn_user
       - openvpn_password
@@ -27,7 +25,6 @@ services:
       - PORT_FORWARD_ONLY=${PORT_FORWARD_ONLY:-off}
       - VPN_PORT_FORWARDING=${VPN_PORT_FORWARDING:-off}
       - FIREWALL_OUTBOUND_SUBNETS=172.60.0.0/24
-      # Prowlarr indexer HTTP (see prowlarr_sync_gluetun_proxy). Off unless set.
       - HTTPPROXY=on
       - TZ=${TZ}
     healthcheck:
@@ -79,46 +76,6 @@ services:
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
     restart: unless-stopped
-
-  vpn-watchdog:
-    image: assemblrr/vpn-watchdog:local
-    pull_policy: build
-    build:
-      context: ${INSTALL_DIRECTORY}/compose/sidecars
-      dockerfile: vpn-watchdog.Dockerfile
-    container_name: vpn-watchdog
-    depends_on:
-      gluetun:
-        condition: service_healthy
-    environment:
-      - AUTH_USERNAME_FILE=/run/secrets/auth_username.txt
-      - AUTH_PASSWORD_FILE=/run/secrets/auth_password.txt
-      - TZ=${TZ}
-      - WATCHDOG_INTERVAL=${WATCHDOG_INTERVAL:-30}
-      - WATCHDOG_STALLED_GRAB_SEC=${WATCHDOG_STALLED_GRAB_SEC:-180}
-      - CONFIG_DIR=/config
-      - RADARR_URL=http://radarr:7878
-      - SONARR_URL=http://sonarr:8989
-      # Reach qB & Gluetun control API via Gluetun on the Docker network — do not
-      # share Gluetun's netns (apk / DNS / package installs must not go out the VPN).
-      - QBIT_HOST=gluetun:8081
-      - GLUETUN_CONTROL_URL=http://gluetun:8000
-    volumes:
-      - ${INSTALL_DIRECTORY}/scripts/vpn-watchdog.sh:/scripts/vpn-watchdog.sh:ro
-      - ${INSTALL_DIRECTORY}/config:/config:ro
-      - ${INSTALL_DIRECTORY}/secrets:/run/secrets:ro
-      - /var/run/docker.sock:/var/run/docker.sock
-    command:
-      - -c
-      - |
-        while true; do
-          bash /scripts/vpn-watchdog.sh || true
-          sleep "$${WATCHDOG_INTERVAL:-30}"
-        done
-    restart: unless-stopped
-    networks:
-      assemblrr_network:
-        ipv4_address: 172.60.0.20
 
 secrets:
   openvpn_user:

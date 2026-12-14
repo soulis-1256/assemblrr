@@ -1,5 +1,5 @@
 services:
-  # Jellyfin — open source media server (Jellyfin 12.4+)
+  # Jellyfin — headless media server (Jellyfin 12.4+)
   jellyfin:
     image: lscr.io/linuxserver/jellyfin:12.4ubu2604-ls60
     container_name: jellyfin
@@ -60,8 +60,6 @@ services:
       - /etc/localtime:/etc/localtime:ro
       - ${MEDIA_DIRECTORY}:/data
       - ${INSTALL_DIRECTORY}/config/sonarr:/config
-      - ${INSTALL_DIRECTORY}/scripts:/scripts:ro
-      - ${INSTALL_DIRECTORY}/secrets:/run/secrets:ro
     ports:
       - 8989:8989
     healthcheck:
@@ -88,8 +86,6 @@ services:
       - /etc/localtime:/etc/localtime:ro
       - ${MEDIA_DIRECTORY}:/data
       - ${INSTALL_DIRECTORY}/config/radarr:/config
-      - ${INSTALL_DIRECTORY}/scripts:/scripts:ro
-      - ${INSTALL_DIRECTORY}/secrets:/run/secrets:ro
     ports:
       - 7878:7878
     healthcheck:
@@ -129,77 +125,7 @@ services:
       assemblrr_network:
         ipv4_address: 172.60.0.15
 
-  # Seerr — media request management (internal; published via seerr-gateway:5055)
-  seerr:
-    image: ghcr.io/seerr-team/seerr:v3.5.2
-    container_name: seerr
-    init: true
-    environment:
-      - TZ=${TZ}
-    volumes:
-      - /etc/localtime:/etc/localtime:ro
-      - ${INSTALL_DIRECTORY}/config/seerr:/app/config
-    expose:
-      - "5055"
-    healthcheck:
-      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://127.0.0.1:5055/api/v1/settings/public"]
-      interval: 30s
-      timeout: 5s
-      retries: 5
-      start_period: 60s
-      start_interval: 2s
-    restart: unless-stopped
-    networks:
-      assemblrr_network:
-        ipv4_address: 172.60.0.17
-
-  # Authenticating reverse proxy in front of Seerr: pass-through + delete-request purge.
-  # TV: season-scoped via Sonarr when the request is a subset of remaining seasons.
-  # SEERR_DELETE_REQUEST_PURGE=0 disables intercept (stock Seerr semantics).
-  seerr-gateway:
-    image: python:3.12.16-alpine
-    container_name: seerr-gateway
-    environment:
-      - TZ=${TZ}
-      - SEERR_UPSTREAM=http://seerr:5055
-      - SEERR_GATEWAY_LISTEN=0.0.0.0
-      - SEERR_GATEWAY_PORT=5055
-      - SEERR_DELETE_REQUEST_PURGE=${SEERR_DELETE_REQUEST_PURGE:-1}
-      - SONARR_URL=http://sonarr:8989
-      - SONARR_CONFIG=/config/sonarr/config.xml
-      - RADARR_URL=http://radarr:7878
-      - RADARR_CONFIG=/config/radarr/config.xml
-    volumes:
-      - /etc/localtime:/etc/localtime:ro
-      - ${INSTALL_DIRECTORY}/scripts/seerr-gateway.py:/scripts/seerr-gateway.py:ro
-      # Bind the dir, not config.xml — Docker creates a directory if the file is missing.
-      - ${INSTALL_DIRECTORY}/config/sonarr:/config/sonarr:ro
-      - ${INSTALL_DIRECTORY}/config/radarr:/config/radarr:ro
-    ports:
-      - 5055:5055
-    depends_on:
-      seerr:
-        condition: service_healthy
-    healthcheck:
-      test:
-        [
-          "CMD",
-          "python3",
-          "-c",
-          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5055/_assemblrr/ready', timeout=5)",
-        ]
-      interval: 30s
-      timeout: 5s
-      retries: 3
-      start_period: 30s
-      start_interval: 2s
-    command: ["python3", "/scripts/seerr-gateway.py"]
-    restart: unless-stopped
-    networks:
-      assemblrr_network:
-        ipv4_address: 172.60.0.24
-
-  # Recyclarr — automatically syncs TRaSH guides (:latest not published; pin 8.x)
+  # Recyclarr — automatically syncs TRaSH guides
   recyclarr:
     image: ghcr.io/recyclarr/recyclarr:8.8.1
     container_name: recyclarr
@@ -214,36 +140,6 @@ services:
     networks:
       assemblrr_network:
         ipv4_address: 172.60.0.18
-
-  # Deletes under /data/media -> purge *arr entry + qB / SABnzbd items
-  media-purge-watch:
-    image: assemblrr/media-purge-watch:local
-    pull_policy: build
-    build:
-      context: ${INSTALL_DIRECTORY}/compose/sidecars
-      dockerfile: media-purge-watch.Dockerfile
-    container_name: media-purge-watch
-    environment:
-      - TZ=${TZ}
-      - MEDIA_ROOT=/data
-      - CONFIG_DIR=/config
-      - RADARR_URL=http://radarr:7878
-      - SONARR_URL=http://sonarr:8989
-      - SABNZBD_URL=http://sabnzbd:8080
-      - AUTH_USERNAME_FILE=/run/secrets/auth_username.txt
-      - AUTH_PASSWORD_FILE=/run/secrets/auth_password.txt
-      - MEDIA_PURGE_WATCH=${MEDIA_PURGE_WATCH:-1}
-    volumes:
-      - /etc/localtime:/etc/localtime:ro
-      - ${MEDIA_DIRECTORY}:/data
-      - ${INSTALL_DIRECTORY}/config:/config:ro
-      - ${INSTALL_DIRECTORY}/scripts:/scripts:ro
-      - ${INSTALL_DIRECTORY}/secrets:/run/secrets:ro
-    command: ["/scripts/media-purge-watch.sh"]
-    restart: unless-stopped
-    networks:
-      assemblrr_network:
-        ipv4_address: 172.60.0.23
 
   # Bazarr — automatic subtitle management (Sonarr/Radarr companion)
   bazarr:

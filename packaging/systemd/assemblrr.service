@@ -1,0 +1,13 @@
+[Unit]
+Description=assemblrr user-level media stack daemon
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/assemblrr daemon
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,336 @@
+use assemblrr_protocol::{MediaSegment, MediaType, PlaybackEventState};
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+use crate::error::CoreResult;
+
+// ---------------------------------------------------------------------------
+// TMDB domain types & trait
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TmdbSummary {
+    pub media_type: MediaType,
+    pub tmdb_id: u64,
+    pub title: String,
+    pub overview: String,
+    pub year: Option<u16>,
+    pub rating: Option<f64>,
+    pub poster_path: Option<String>,
+    pub backdrop_path: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TmdbCast {
+    pub name: String,
+    pub character: Option<String>,
+    pub profile_path: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TmdbMovieDetail {
+    pub tmdb_id: u64,
+    pub title: String,
+    pub tagline: Option<String>,
+    pub overview: String,
+    pub year: Option<u16>,
+    pub runtime_minutes: Option<u32>,
+    pub rating: Option<f64>,
+    pub genres: Vec<String>,
+    pub poster_path: Option<String>,
+    pub backdrop_path: Option<String>,
+    pub cast: Vec<TmdbCast>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TmdbSeasonSummary {
+    pub season_number: u32,
+    pub name: String,
+    pub episode_count: u32,
+    pub poster_path: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TmdbEpisode {
+    pub season_number: u32,
+    pub episode_number: u32,
+    pub name: String,
+    pub overview: Option<String>,
+    pub still_path: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TmdbTvDetail {
+    pub tmdb_id: u64,
+    pub tvdb_id: Option<u64>,
+    pub title: String,
+    pub tagline: Option<String>,
+    pub overview: String,
+    pub year: Option<u16>,
+    pub rating: Option<f64>,
+    pub genres: Vec<String>,
+    pub poster_path: Option<String>,
+    pub backdrop_path: Option<String>,
+    pub cast: Vec<TmdbCast>,
+    pub seasons: Vec<TmdbSeasonSummary>,
+}
+
+#[async_trait]
+pub trait TmdbClient: Send + Sync {
+    async fn trending_movies(&self) -> CoreResult<Vec<TmdbSummary>>;
+    async fn trending_tv(&self) -> CoreResult<Vec<TmdbSummary>>;
+    async fn popular_movies(&self) -> CoreResult<Vec<TmdbSummary>>;
+    async fn popular_tv(&self) -> CoreResult<Vec<TmdbSummary>>;
+    async fn search_multi(&self, query: &str) -> CoreResult<Vec<TmdbSummary>>;
+    async fn movie_detail(&self, tmdb_id: u64) -> CoreResult<TmdbMovieDetail>;
+    async fn tv_detail(&self, tmdb_id: u64) -> CoreResult<TmdbTvDetail>;
+    async fn tv_season_episodes(
+        &self,
+        tmdb_id: u64,
+        season_number: u32,
+    ) -> CoreResult<Vec<TmdbEpisode>>;
+    async fn tv_external_tvdb_id(&self, tmdb_id: u64) -> CoreResult<Option<u64>>;
+}
+
+// ---------------------------------------------------------------------------
+// Jellyfin domain types & trait
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JellyfinAuthSession {
+    pub access_token: String,
+    pub user_id: String,
+    pub username: String,
+    pub server_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JellyfinLibraryItem {
+    pub id: String,
+    pub item_type: String,
+    pub name: String,
+    pub series_name: Option<String>,
+    pub series_id: Option<String>,
+    pub season_number: Option<u32>,
+    pub episode_number: Option<u32>,
+    pub overview: Option<String>,
+    pub year: Option<u16>,
+    pub tmdb_id: Option<u64>,
+    pub tvdb_id: Option<u64>,
+    pub position_ticks: u64,
+    pub runtime_ticks: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JellyfinMediaStream {
+    pub index: i32,
+    pub stream_type: String,
+    pub codec: Option<String>,
+    pub language: Option<String>,
+    pub display_title: String,
+    pub is_default: bool,
+    pub is_forced: bool,
+    pub is_external: bool,
+    pub channels: Option<i32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JellyfinChapter {
+    pub name: String,
+    pub start_ticks: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JellyfinTrickplayMeta {
+    pub width: u32,
+    pub height: u32,
+    pub tile_width: u32,
+    pub tile_height: u32,
+    pub thumbnail_count: u32,
+    pub interval_ms: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JellyfinItemDetail {
+    pub id: String,
+    pub media_source_id: String,
+    pub name: String,
+    pub series_name: Option<String>,
+    pub series_id: Option<String>,
+    pub season_number: Option<u32>,
+    pub episode_number: Option<u32>,
+    pub position_ticks: u64,
+    pub runtime_ticks: u64,
+    pub streams: Vec<JellyfinMediaStream>,
+    pub chapters: Vec<JellyfinChapter>,
+    pub trickplay: Option<JellyfinTrickplayMeta>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JellyfinPlaybackReport {
+    pub item_id: String,
+    pub state: PlaybackEventState,
+    pub position_ticks: u64,
+    pub is_paused: bool,
+    pub media_source_id: Option<String>,
+    pub play_session_id: Option<String>,
+    pub audio_stream_index: Option<i32>,
+    pub subtitle_stream_index: Option<i32>,
+}
+
+#[async_trait]
+pub trait JellyfinClient: Send + Sync {
+    fn base_url(&self) -> &str;
+    async fn authenticate_by_name(
+        &self,
+        username: &str,
+        password: &str,
+    ) -> CoreResult<JellyfinAuthSession>;
+    async fn resume_items(
+        &self,
+        user_id: &str,
+        token: &str,
+    ) -> CoreResult<Vec<JellyfinLibraryItem>>;
+    async fn next_up_items(
+        &self,
+        user_id: &str,
+        token: &str,
+    ) -> CoreResult<Vec<JellyfinLibraryItem>>;
+    async fn list_movies(&self, token: &str) -> CoreResult<Vec<JellyfinLibraryItem>>;
+    async fn list_series(&self, token: &str) -> CoreResult<Vec<JellyfinLibraryItem>>;
+    async fn list_series_episodes(
+        &self,
+        series_id: &str,
+        user_id: Option<&str>,
+        token: &str,
+    ) -> CoreResult<Vec<JellyfinLibraryItem>>;
+    async fn get_item_detail(
+        &self,
+        item_id: &str,
+        user_id: Option<&str>,
+        token: &str,
+    ) -> CoreResult<JellyfinItemDetail>;
+    async fn get_media_segments(
+        &self,
+        item_id: &str,
+        token: &str,
+    ) -> CoreResult<Vec<MediaSegment>>;
+    async fn report_playback(&self, token: &str, report: &JellyfinPlaybackReport)
+        -> CoreResult<()>;
+    async fn trigger_library_refresh_safe(&self, token: &str) -> CoreResult<bool>;
+}
+
+// ---------------------------------------------------------------------------
+// Radarr & Sonarr domain types & traits
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ArrRootFolder {
+    pub id: u64,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ArrQualityProfile {
+    pub id: u64,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RadarrMovie {
+    pub id: u64,
+    pub tmdb_id: u64,
+    pub title: String,
+    pub monitored: bool,
+    pub has_file: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ArrQueueRecord {
+    pub id: u64,
+    pub movie_id: Option<u64>,
+    pub series_id: Option<u64>,
+    pub episode_id: Option<u64>,
+    pub tmdb_id: Option<u64>,
+    pub tvdb_id: Option<u64>,
+    pub title: String,
+    pub status: String,
+    pub tracked_download_state: Option<String>,
+    pub size: f64,
+    pub sizeleft: f64,
+    pub timeleft: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SonarrSeason {
+    pub season_number: u32,
+    pub monitored: bool,
+    pub episode_file_count: u32,
+    pub episode_count: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SonarrSeries {
+    pub id: u64,
+    pub tvdb_id: u64,
+    pub title: String,
+    pub monitored: bool,
+    pub seasons: Vec<SonarrSeason>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AddMovieRequest {
+    pub tmdb_id: u64,
+    pub title: String,
+    pub year: u16,
+    pub quality_profile_id: u64,
+    pub root_folder_path: String,
+}
+
+#[async_trait]
+pub trait RadarrClient: Send + Sync {
+    async fn list_movies(&self) -> CoreResult<Vec<RadarrMovie>>;
+    async fn get_queue(&self) -> CoreResult<Vec<ArrQueueRecord>>;
+    async fn list_root_folders(&self) -> CoreResult<Vec<ArrRootFolder>>;
+    async fn list_quality_profiles(&self) -> CoreResult<Vec<ArrQualityProfile>>;
+    async fn add_movie(&self, req: &AddMovieRequest) -> CoreResult<RadarrMovie>;
+    async fn delete_queue_item(&self, queue_id: u64, remove_from_client: bool) -> CoreResult<()>;
+    async fn delete_movie(&self, movie_id: u64, delete_files: bool) -> CoreResult<()>;
+    async fn check_health(&self) -> CoreResult<()>;
+}
+
+#[async_trait]
+pub trait SonarrClient: Send + Sync {
+    async fn list_series(&self) -> CoreResult<Vec<SonarrSeries>>;
+    async fn lookup_by_tvdb(&self, tvdb_id: u64) -> CoreResult<Option<serde_json::Value>>;
+    async fn get_queue(&self) -> CoreResult<Vec<ArrQueueRecord>>;
+    async fn list_root_folders(&self) -> CoreResult<Vec<ArrRootFolder>>;
+    async fn list_quality_profiles(&self) -> CoreResult<Vec<ArrQualityProfile>>;
+    async fn add_series(
+        &self,
+        lookup_json: serde_json::Value,
+        seasons: Option<&[u32]>,
+        quality_profile_id: u64,
+        root_folder_path: &str,
+    ) -> CoreResult<SonarrSeries>;
+    async fn monitor_seasons_and_search(
+        &self,
+        series_id: u64,
+        seasons: &[u32],
+    ) -> CoreResult<()>;
+    async fn delete_queue_item(&self, queue_id: u64, remove_from_client: bool) -> CoreResult<()>;
+    async fn delete_series(&self, series_id: u64, delete_files: bool) -> CoreResult<()>;
+    async fn check_health(&self) -> CoreResult<()>;
+}
+
+pub fn parse_provider_u64(map: &Option<HashMap<String, String>>, key: &str) -> Option<u64> {
+    let m = map.as_ref()?;
+    m.get(key)
+        .or_else(|| {
+            m.iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(key))
+                .map(|(_, v)| v)
+        })
+        .and_then(|v| v.trim().parse::<u64>().ok())
+}
