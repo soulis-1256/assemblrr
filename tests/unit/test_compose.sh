@@ -123,6 +123,7 @@ assert_not_contains "$(sed -n '/compose_up_stack/,/exit 1/p' "$REPO_ROOT/bin/set
 test_suite "healthcheck fast-start and steady-state intervals"
 assert_contains "$(grep start_interval "$REPO_ROOT/compose/base.yaml")" "start_interval: 2s" "base.yaml has fast healthcheck start_interval"
 assert_contains "$(grep start_interval "$REPO_ROOT/compose/vpn.yaml")" "start_interval: 2s" "vpn.yaml has fast healthcheck start_interval"
+assert_contains "$(awk '/^  bazarr:/,/^networks:/{print}' "$REPO_ROOT/compose/base.yaml")" "start_period: 60s" "bazarr has 60s start_period matching other *arr services"
 assert_not_contains "$(grep -E '^\s+interval:' "$REPO_ROOT/compose/base.yaml")" "interval: 5s" "base.yaml has no 5s steady-state healthcheck"
 assert_not_contains "$(grep -E '^\s+interval:' "$REPO_ROOT/compose/base.yaml")" "interval: 10s" "base.yaml has no 10s steady-state healthcheck"
 assert_not_contains "$(grep -E '^\s+interval:' "$REPO_ROOT/compose/vpn.yaml")" "interval: 5s" "vpn.yaml has no 5s steady-state healthcheck"

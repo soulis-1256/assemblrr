@@ -264,7 +264,7 @@ services:
       interval: 30s
       timeout: 5s
       retries: 3
-      start_period: 30s
+      start_period: 60s
       start_interval: 2s
     restart: unless-stopped
     networks:
