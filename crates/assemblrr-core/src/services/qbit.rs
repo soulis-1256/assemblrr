@@ -61,7 +61,7 @@ pub fn write_qbit_preconf(
     content.push_str("WebUI\\AlternativeUIEnabled=false\n");
     content.push_str("WebUI\\LocalHostAuth=true\n");
     content.push_str("WebUI\\AuthSubnetWhitelistEnabled=true\n");
-    content.push_str("WebUI\\AuthSubnetWhitelist=172.60.0.0/24\n");
+    content.push_str("WebUI\\AuthSubnetWhitelist=172.28.0.0/24\n");
 
     write_private_file(&conf_path, &content)
 }
@@ -129,7 +129,7 @@ impl ReqwestQbitClient {
             "web_ui_sessions_count_limit": 1000,
             "bypass_local_auth": false,
             "bypass_auth_subnet_whitelist_enabled": true,
-            "bypass_auth_subnet_whitelist": "172.60.0.0/24",
+            "bypass_auth_subnet_whitelist": "172.28.0.0/24",
         });
 
         let resp = self

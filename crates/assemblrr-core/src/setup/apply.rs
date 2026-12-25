@@ -361,6 +361,32 @@ pub async fn apply_setup(
 
     ensure_config_directories(&cfg.paths.install_dir)?;
     ensure_media_directories(&cfg.paths.media_dir)?;
+
+    // If Bazarr's configured host port (default 6767) is already bound by a non-Bazarr
+    // host process (e.g., Paseo on :6767), automatically pick a free fallback port so
+    // `docker compose up` does not fail on host port collision.
+    if start_stack {
+        let current_port = cfg.bazarr_host_port();
+        let bazarr_running = docker
+            .inspect_health("bazarr")
+            .await
+            .is_some_and(|s| s == "healthy" || s == "starting" || s == "running");
+        if !bazarr_running && std::net::TcpListener::bind(("0.0.0.0", current_port)).is_err() {
+            if let Some(free_port) = (current_port.saturating_add(1)..=current_port.saturating_add(20))
+                .find(|&p| std::net::TcpListener::bind(("0.0.0.0", p)).is_ok())
+            {
+                cfg.endpoints.bazarr_url = format!("http://127.0.0.1:{free_port}");
+                events.publish(WsEvent::SetupService {
+                    service: "bazarr".to_string(),
+                    state: "warning".to_string(),
+                    detail: Some(format!(
+                        "Host port {current_port} already in use — binding Bazarr on :{free_port}"
+                    )),
+                });
+            }
+        }
+    }
+
     let _ = write_qbit_preconf(
         &cfg.paths.install_dir,
         &cfg.account.username,
@@ -374,10 +400,74 @@ pub async fn apply_setup(
     let mut warnings: Vec<String> = Vec::new();
 
     if start_stack {
+        // Early VPN gate (parity with assemblrr v1): when VPN is enabled, start ONLY
+        // Gluetun first and verify it becomes healthy before starting any other service.
+        // If the VPN tunnel fails, abort immediately with Gluetun's logs.
+        if cfg.vpn.enabled {
+            events.publish(WsEvent::SetupPhase {
+                phase: "vpn_gate".to_string(),
+                message: "Starting Gluetun VPN tunnel and verifying handshake…".to_string(),
+                progress_percent: 15,
+            });
+            events.publish(WsEvent::SetupService {
+                service: "gluetun".to_string(),
+                state: "starting".to_string(),
+                detail: Some("verifying VPN tunnel before starting stack".to_string()),
+            });
+
+            docker
+                .compose_up(
+                    &cfg.paths.install_dir,
+                    &compose_files,
+                    &["gluetun".to_string()],
+                )
+                .await?;
+
+            let mut gluetun_healthy = false;
+            for attempt in 1..=60 {
+                match docker.inspect_health("gluetun").await.as_deref() {
+                    Some("healthy") => {
+                        gluetun_healthy = true;
+                        break;
+                    }
+                    Some("exited") | Some("dead") => {
+                        let logs = docker.container_logs("gluetun", 40).await.unwrap_or_default();
+                        return Err(CoreError::Docker(format!(
+                            "Gluetun VPN container exited before becoming healthy — aborting setup.\n{logs}"
+                        )));
+                    }
+                    other => {
+                        events.publish(WsEvent::SetupPhase {
+                            phase: "vpn_gate".to_string(),
+                            message: format!(
+                                "Waiting for Gluetun VPN tunnel ({attempt}s, state: {})…",
+                                other.unwrap_or("starting")
+                            ),
+                            progress_percent: (15 + (attempt.min(10) as u8 / 2)),
+                        });
+                    }
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+
+            if !gluetun_healthy {
+                let logs = docker.container_logs("gluetun", 40).await.unwrap_or_default();
+                return Err(CoreError::Docker(format!(
+                    "Gluetun VPN failed to become healthy within 60s — aborting setup so no services start without VPN.\n{logs}"
+                )));
+            }
+
+            events.publish(WsEvent::SetupService {
+                service: "gluetun".to_string(),
+                state: "healthy".to_string(),
+                detail: Some("VPN tunnel verified".to_string()),
+            });
+        }
+
         events.publish(WsEvent::SetupPhase {
             phase: "containers".to_string(),
             message: "Starting Docker Compose stack (pulling/creating containers)…".to_string(),
-            progress_percent: 18,
+            progress_percent: 22,
         });
 
         for (id, _, _) in crate::docker::expected_services(Some(&cfg)) {

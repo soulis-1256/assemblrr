@@ -6,11 +6,11 @@ use assemblrr_core::docker::build_stack_status;
 use assemblrr_core::services::{RadarrClient, SonarrClient};
 use assemblrr_core::CoreError;
 use assemblrr_protocol::{
-    IndexersResponse, StackActionResponse, StackStatusResponse, SubtitleProvidersResponse,
-    UpdateIndexersRequest, UpdateIndexersResponse, UpdateSubtitleProvidersRequest,
-    UpdateSubtitleProvidersResponse, WsEvent,
+    IndexersResponse, ServiceLogsResponse, StackActionResponse, StackStatusResponse,
+    SubtitleProvidersResponse, UpdateIndexersRequest, UpdateIndexersResponse,
+    UpdateSubtitleProvidersRequest, UpdateSubtitleProvidersResponse, WsEvent,
 };
-use axum::extract::{Query, State};
+use axum::extract::{Path, Query, State};
 use axum::Json;
 use serde::Deserialize;
 
@@ -21,6 +21,34 @@ use crate::daemon::state::AppState;
 pub struct SearchQuery {
     #[serde(default)]
     pub q: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct LogsQuery {
+    #[serde(default)]
+    pub tail: Option<u32>,
+}
+
+pub async fn service_logs(
+    State(state): State<Arc<AppState>>,
+    Path(service): Path<String>,
+    Query(query): Query<LogsQuery>,
+) -> Result<Json<ServiceLogsResponse>, DaemonApiError> {
+    let clean = service.trim();
+    if clean.is_empty()
+        || !clean
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+    {
+        return Err(CoreError::Validation(format!("Invalid service name '{service}'")).into());
+    }
+    let tail = query.tail.unwrap_or(200).clamp(10, 2000);
+    let logs = state.docker.container_logs(clean, tail).await?;
+    Ok(Json(ServiceLogsResponse {
+        service: clean.to_string(),
+        tail,
+        logs,
+    }))
 }
 
 pub async fn status(State(state): State<Arc<AppState>>) -> Json<StackStatusResponse> {

@@ -21,4 +21,4 @@ services:
     restart: unless-stopped
     networks:
       assemblrr_network:
-        ipv4_address: 172.60.0.17
+        ipv4_address: 172.28.0.17

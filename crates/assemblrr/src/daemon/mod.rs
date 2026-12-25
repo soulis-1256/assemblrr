@@ -40,6 +40,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/stack/start", post(routes::stack::start))
         .route("/v1/stack/stop", post(routes::stack::stop))
         .route("/v1/stack/restart", post(routes::stack::restart))
+        .route("/v1/stack/logs/{service}", get(routes::stack::service_logs))
         .route(
             "/v1/stack/indexers",
             get(routes::stack::list_indexers).put(routes::stack::update_indexers),

@@ -78,9 +78,10 @@ impl CliDockerRunner {
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
             let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            let detail = if !stderr.is_empty() { stderr } else { stdout };
+            let raw = if !stderr.is_empty() { stderr } else { stdout };
+            let detail = summarize_docker_error(&raw);
             return Err(CoreError::Docker(format!(
-                "docker {} failed: {}",
+                "docker {} failed:\n{}",
                 args.first().map(String::as_str).unwrap_or(""),
                 detail
             )));
@@ -118,6 +119,7 @@ impl DockerRunner for CliDockerRunner {
         let mut args = Self::build_compose_args(project_dir, compose_files);
         args.push("up".to_string());
         args.push("-d".to_string());
+        args.push("--quiet-pull".to_string());
         if services.is_empty() {
             args.push("--remove-orphans".to_string());
         } else {
@@ -224,14 +226,44 @@ impl DockerRunner for CliDockerRunner {
     }
 
     async fn container_logs(&self, container_name: &str, tail: u32) -> CoreResult<String> {
+        let inspect = Command::new("docker")
+            .args([
+                "inspect",
+                "--format=Status={{.State.Status}} ExitCode={{.State.ExitCode}}{{if .State.Error}} Error={{.State.Error}}{{end}}",
+                container_name,
+            ])
+            .output()
+            .await
+            .ok();
+        let mut combined = String::new();
+        if let Some(out) = inspect {
+            if out.status.success() {
+                let header = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !header.is_empty() {
+                    combined.push_str(&header);
+                    combined.push('\n');
+                }
+            }
+        }
         let output = Command::new("docker")
             .args(["logs", "--tail", &tail.to_string(), container_name])
             .output()
             .await
             .map_err(|e| CoreError::Docker(format!("docker logs failed: {e}")))?;
-        let mut combined = String::from_utf8_lossy(&output.stdout).to_string();
-        combined.push_str(&String::from_utf8_lossy(&output.stderr));
-        Ok(combined)
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if !stdout.trim().is_empty() || !stderr.trim().is_empty() {
+            if !combined.is_empty() {
+                combined.push_str("--- container logs ---\n");
+            }
+            combined.push_str(&stdout);
+            combined.push_str(&stderr);
+        } else if !output.status.success() && combined.is_empty() {
+            return Err(CoreError::Docker(format!(
+                "Could not read logs for '{container_name}'"
+            )));
+        }
+        Ok(combined.trim().to_string())
     }
 
     async fn stop_container(&self, container_name: &str) -> CoreResult<()> {
@@ -278,20 +310,78 @@ pub fn parse_ps_rows(raw: &str) -> Vec<ContainerPsRow> {
     rows
 }
 
+/// Strips noisy `docker compose pull` layer progress lines so actual errors
+/// (like port conflicts or bad mount paths) appear cleanly at the top.
+pub fn summarize_docker_error(raw: &str) -> String {
+    let mut kept: Vec<&str> = Vec::new();
+    for line in raw.lines() {
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let is_pull_noise = t.contains("Pulling fs layer")
+            || t.contains("Verifying Checksum")
+            || t.contains("Download complete")
+            || t.contains("Pull complete")
+            || t.contains("Already exists")
+            || t.ends_with(" Waiting")
+            || t.ends_with(" Pulling")
+            || t.contains(" Downloading [")
+            || t.contains(" Extracting [");
+        if !is_pull_noise {
+            kept.push(t);
+        }
+    }
+    if kept.is_empty() {
+        let fallback: Vec<&str> = raw
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .rev()
+            .take(20)
+            .collect();
+        return fallback.into_iter().rev().collect::<Vec<_>>().join("\n");
+    }
+    if kept.len() > 40 {
+        let tail = &kept[kept.len() - 40..];
+        return tail.join("\n");
+    }
+    kept.join("\n")
+}
+
 struct ServiceCatalogDef {
     id: &'static str,
     name: &'static str,
-    ui_url: Option<&'static str>,
+    ui_url: Option<String>,
 }
 
-pub fn expected_services(cfg: Option<&Config>) -> Vec<(&'static str, &'static str, Option<&'static str>)> {
+pub fn expected_services(cfg: Option<&Config>) -> Vec<(&'static str, &'static str, Option<String>)> {
+    let jellyfin_url = cfg
+        .map(|c| c.endpoints.jellyfin_url.clone())
+        .unwrap_or_else(|| "http://127.0.0.1:8096".to_string());
+    let radarr_url = cfg
+        .map(|c| c.endpoints.radarr_url.clone())
+        .unwrap_or_else(|| "http://127.0.0.1:7878".to_string());
+    let sonarr_url = cfg
+        .map(|c| c.endpoints.sonarr_url.clone())
+        .unwrap_or_else(|| "http://127.0.0.1:8989".to_string());
+    let prowlarr_url = cfg
+        .map(|c| c.endpoints.prowlarr_url.clone())
+        .unwrap_or_else(|| "http://127.0.0.1:9696".to_string());
+    let bazarr_url = cfg
+        .map(|c| c.endpoints.bazarr_url.clone())
+        .unwrap_or_else(|| "http://127.0.0.1:6767".to_string());
+    let qbit_url = cfg
+        .map(|c| c.endpoints.qbit_url.clone())
+        .unwrap_or_else(|| "http://127.0.0.1:8081".to_string());
+
     let mut svcs = vec![
-        ("jellyfin", "Jellyfin", Some("http://127.0.0.1:8096")),
-        ("radarr", "Radarr", Some("http://127.0.0.1:7878")),
-        ("sonarr", "Sonarr", Some("http://127.0.0.1:8989")),
-        ("prowlarr", "Prowlarr", Some("http://127.0.0.1:9696")),
-        ("bazarr", "Bazarr", Some("http://127.0.0.1:6767")),
-        ("qbittorrent", "qBittorrent", Some("http://127.0.0.1:8081")),
+        ("jellyfin", "Jellyfin", Some(jellyfin_url)),
+        ("radarr", "Radarr", Some(radarr_url)),
+        ("sonarr", "Sonarr", Some(sonarr_url)),
+        ("prowlarr", "Prowlarr", Some(prowlarr_url)),
+        ("bazarr", "Bazarr", Some(bazarr_url)),
+        ("qbittorrent", "qBittorrent", Some(qbit_url)),
         ("recyclarr", "Recyclarr", None),
     ];
 
@@ -301,13 +391,13 @@ pub fn expected_services(cfg: Option<&Config>) -> Vec<(&'static str, &'static st
             svcs.push(("deunhealth", "Deunhealth", None));
         }
         if c.features.seerr_enabled {
-            svcs.push(("seerr", "Seerr", Some("http://127.0.0.1:5055")));
+            svcs.push(("seerr", "Seerr", Some("http://127.0.0.1:5055".to_string())));
         }
         if c.features.byparr_enabled {
             svcs.push(("byparr", "Byparr", None));
         }
         if c.features.usenet_enabled {
-            svcs.push(("sabnzbd", "SABnzbd", Some("http://127.0.0.1:8085")));
+            svcs.push(("sabnzbd", "SABnzbd", Some("http://127.0.0.1:8085".to_string())));
         }
     }
 
@@ -370,7 +460,7 @@ pub fn build_stack_status(
             state,
             health,
             ready,
-            ui_url: def.ui_url.map(ToOwned::to_owned),
+            ui_url: def.ui_url,
             detail,
         });
     }

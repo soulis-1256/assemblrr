@@ -24,7 +24,7 @@ services:
       - OPENVPN_CIPHERS=AES-256-GCM
       - PORT_FORWARD_ONLY=${PORT_FORWARD_ONLY:-off}
       - VPN_PORT_FORWARDING=${VPN_PORT_FORWARDING:-off}
-      - FIREWALL_OUTBOUND_SUBNETS=172.60.0.0/24
+      - FIREWALL_OUTBOUND_SUBNETS=172.28.0.0/24
       - HTTPPROXY=on
       - TZ=${TZ}
     healthcheck:
@@ -43,7 +43,7 @@ services:
     restart: unless-stopped
     networks:
       assemblrr_network:
-        ipv4_address: 172.60.0.19
+        ipv4_address: 172.28.0.19
 
   qbittorrent:
     network_mode: "service:gluetun"

@@ -24,7 +24,7 @@ services:
     restart: unless-stopped
     networks:
       assemblrr_network:
-        ipv4_address: 172.60.0.11
+        ipv4_address: 172.28.0.11
 
   # qBittorrent — torrent client (ports/network added by vpn or direct-access overlay)
   qbittorrent:
@@ -72,7 +72,7 @@ services:
     restart: unless-stopped
     networks:
       assemblrr_network:
-        ipv4_address: 172.60.0.13
+        ipv4_address: 172.28.0.13
 
   # Radarr — movie management and automation
   radarr:
@@ -98,7 +98,7 @@ services:
     restart: unless-stopped
     networks:
       assemblrr_network:
-        ipv4_address: 172.60.0.14
+        ipv4_address: 172.28.0.14
 
   # Prowlarr — indexer management for *arr apps
   prowlarr:
@@ -123,7 +123,7 @@ services:
     restart: unless-stopped
     networks:
       assemblrr_network:
-        ipv4_address: 172.60.0.15
+        ipv4_address: 172.28.0.15
 
   # Recyclarr — automatically syncs TRaSH guides
   recyclarr:
@@ -139,7 +139,7 @@ services:
     restart: unless-stopped
     networks:
       assemblrr_network:
-        ipv4_address: 172.60.0.18
+        ipv4_address: 172.28.0.18
 
   # Bazarr — automatic subtitle management (Sonarr/Radarr companion)
   bazarr:
@@ -154,7 +154,7 @@ services:
       - ${MEDIA_DIRECTORY}:/data
       - ${INSTALL_DIRECTORY}/config/bazarr:/config
     ports:
-      - 6767:6767
+      - ${BAZARR_PORT:-6767}:6767
     healthcheck:
       test: ["CMD", "curl", "-sf", "http://127.0.0.1:6767/api/system/ping"]
       interval: 30s
@@ -165,11 +165,11 @@ services:
     restart: unless-stopped
     networks:
       assemblrr_network:
-        ipv4_address: 172.60.0.22
+        ipv4_address: 172.28.0.22
 
 networks:
   assemblrr_network:
     name: assemblrr_network
     ipam:
       config:
-        - subnet: 172.60.0.0/24
+        - subnet: 172.28.0.0/24

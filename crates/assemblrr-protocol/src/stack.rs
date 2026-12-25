@@ -91,3 +91,10 @@ pub struct UpdateSubtitleProvidersResponse {
     pub selected: Vec<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ServiceLogsResponse {
+    pub service: String,
+    pub tail: u32,
+    pub logs: String,
+}
+
