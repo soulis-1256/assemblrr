@@ -1,3 +1,5 @@
+mod pending;
+
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
@@ -250,6 +252,14 @@ impl RequestEngine {
     /// - `movie:<tmdb_id>` -> drains matching Radarr queue items & removes movie if no file exists yet
     /// - `tv:<tmdb_id>` -> drains matching Sonarr queue items & removes series if no episode files exist yet
     pub async fn cancel_request(&self, request_id: &str) -> CoreResult<CancelRequestResponse> {
+        if request_id.starts_with("pending-") {
+            self.cancel_pending(request_id).await?;
+            return Ok(CancelRequestResponse {
+                request_id: request_id.into(),
+                cancelled: true,
+                message: "Request cancelled".into(),
+            });
+        }
         let (kind, raw_id) = request_id.split_once(':').ok_or_else(|| {
             CoreError::Validation(format!(
                 "Invalid request id '{request_id}' (expected radarr:<id>, sonarr:<id>, movie:<tmdb_id>, or tv:<tmdb_id>)"

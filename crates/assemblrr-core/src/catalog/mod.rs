@@ -521,7 +521,11 @@ impl CatalogEngine {
             .iter()
             .any(|s| s.availability == AvailabilityState::Requested);
         let diagnostics = self
-            .compute_tv_diagnostics(overall_availability, any_season_requested)
+            .compute_tv_diagnostics(
+                overall_availability,
+                any_season_requested,
+                sonarr_series.map(|s| s.id),
+            )
             .await;
 
         Ok(TvDetailResponse {
@@ -637,14 +641,22 @@ impl CatalogEngine {
             return None;
         }
 
+        let movie_id = radarr_movie.map(|m| m.id);
         let searching = cmds.iter().any(|c| {
-            matches!(
-                c.name.as_str(),
-                "MoviesSearch" | "MissingMoviesSearch" | "CutoffUnmetMoviesSearch"
-            ) && matches!(
+            let active = matches!(
                 c.status.to_ascii_lowercase().as_str(),
                 "queued" | "started"
-            )
+            );
+            if !active {
+                return false;
+            }
+            let targets_movie = movie_id.is_some_and(|id| c.target_ids.contains(&id));
+            match c.name.as_str() {
+                "MoviesSearch" => c.target_ids.is_empty() || targets_movie,
+                "RefreshMovie" => targets_movie,
+                "MissingMoviesSearch" | "CutoffUnmetMoviesSearch" => true,
+                _ => false,
+            }
         });
         if searching {
             return Some(RequestDiagnostics {
@@ -697,6 +709,7 @@ impl CatalogEngine {
         &self,
         overall: AvailabilityState,
         any_season_requested: bool,
+        series_id: Option<u64>,
     ) -> Option<RequestDiagnostics> {
         let should_check = matches!(
             overall,
@@ -778,13 +791,22 @@ impl CatalogEngine {
         }
 
         let searching = cmds.iter().any(|c| {
-            matches!(
-                c.name.as_str(),
-                "SeriesSearch" | "SeasonSearch" | "EpisodeSearch" | "MissingEpisodeSearch"
-            ) && matches!(
+            let active = matches!(
                 c.status.to_ascii_lowercase().as_str(),
                 "queued" | "started"
-            )
+            );
+            if !active {
+                return false;
+            }
+            let targets_series = series_id.is_some_and(|id| c.target_ids.contains(&id));
+            match c.name.as_str() {
+                "SeriesSearch" | "SeasonSearch" | "EpisodeSearch" => {
+                    c.target_ids.is_empty() || targets_series
+                }
+                "RefreshSeries" => targets_series,
+                "MissingEpisodeSearch" => true,
+                _ => false,
+            }
         });
         if searching {
             return Some(RequestDiagnostics {
@@ -1343,6 +1365,7 @@ mod tests {
     impl SonarrClient for FakeSonarr {
         async fn list_series(&self) -> CoreResult<Vec<SonarrSeries>> {
             Ok(vec![SonarrSeries {
+                tmdb_id: Some(901),
                 id: 11,
                 tvdb_id: 9001,
                 title: "Partial Show".into(),
@@ -1390,6 +1413,11 @@ mod tests {
         async fn delete_queue_item(&self, _: u64, _: bool) -> CoreResult<()> {
             Ok(())
         }
+        async fn unmonitor_seasons(&self, series_id: u64, seasons: &[u32]) -> CoreResult<()> {
+            assert_eq!(series_id, 11);
+            assert_eq!(seasons, [2]);
+            Ok(())
+        }
         async fn delete_series(&self, _: u64, _: bool) -> CoreResult<()> {
             Ok(())
         }
@@ -1411,6 +1439,29 @@ mod tests {
         async fn trigger_series_search(&self, _: u64) -> CoreResult<()> {
             Ok(())
         }
+    }
+
+    #[tokio::test]
+    async fn pending_requests_exclude_transfers_and_completed_seasons() {
+        let engine = crate::requests::RequestEngine::new(
+            Arc::new(FakeTmdb),
+            Arc::new(FakeJellyfin),
+            Some(Arc::new(FakeRadarr::default())),
+            Some(Arc::new(FakeSonarr)),
+            None,
+            crate::events::EventBus::default(),
+        );
+        let result = engine.list_requests().await;
+        assert!(result.warnings.is_empty());
+        assert_eq!(result.requests.len(), 1);
+        let pending = &result.requests[0];
+        assert_eq!(pending.request_id, "pending-tv:9001");
+        assert_eq!(pending.tmdb_id, Some(901));
+        assert_eq!(pending.seasons, [2]);
+        assert!(pending.diagnostics.can_retry_search);
+        assert!(engine.retry_pending(&pending.request_id).await.unwrap().triggered);
+        assert!(engine.cancel_request(&pending.request_id).await.unwrap().cancelled);
+        assert!(engine.cancel_request("pending-movie:200").await.is_err());
     }
 
     #[tokio::test]
@@ -1540,6 +1591,7 @@ mod tests {
                 indexers: 4,
                 download_clients: 1,
                 commands: vec![ArrCommand {
+                    target_ids: vec![3],
                     name: "MoviesSearch".into(),
                     status: "started".into(),
                 }],
@@ -1552,7 +1604,37 @@ mod tests {
         assert_eq!(diag3.state, "searching");
         assert!(diag3.searching);
 
-        // 4. Finished searching, no releases grabbed
+        // 3b. Newly added movie running RefreshMovie before MoviesSearch queues
+        let refreshing_engine = CatalogEngine::new(
+            Arc::new(FakeTmdb),
+            Arc::new(FakeJellyfin),
+            Some(Arc::new(FakeRadarr {
+                movies: vec![RadarrMovie {
+                    id: 30,
+                    tmdb_id: 559,
+                    title: "Onboarding".into(),
+                    monitored: true,
+                    has_file: false,
+                    status: "released".into(),
+                    is_available: true,
+                }],
+                indexers: 4,
+                download_clients: 1,
+                commands: vec![ArrCommand {
+                    target_ids: vec![30],
+                    name: "RefreshMovie".into(),
+                    status: "started".into(),
+                }],
+            })),
+            None,
+            None,
+        );
+        let d3b = refreshing_engine.movie_detail(559, None).await.unwrap();
+        let diag3b = d3b.diagnostics.unwrap();
+        assert_eq!(diag3b.state, "searching");
+        assert!(diag3b.searching);
+
+        // 4. Finished searching, no releases grabbed (search on another movie does not leak)
         let empty_engine = CatalogEngine::new(
             Arc::new(FakeTmdb),
             Arc::new(FakeJellyfin),
@@ -1568,7 +1650,11 @@ mod tests {
                 }],
                 indexers: 4,
                 download_clients: 1,
-                commands: vec![],
+                commands: vec![ArrCommand {
+                    target_ids: vec![999],
+                    name: "MoviesSearch".into(),
+                    status: "started".into(),
+                }],
             })),
             None,
             None,

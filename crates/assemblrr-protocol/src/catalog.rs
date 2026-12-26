@@ -225,3 +225,21 @@ pub struct CancelRequestResponse {
     pub cancelled: bool,
     pub message: String,
 }
+
+/// Monitored titles with missing files and no current transfer.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PendingRequest {
+    pub request_id: String,
+    pub media_type: MediaType,
+    pub title: String,
+    pub tmdb_id: Option<u64>,
+    pub tvdb_id: Option<u64>,
+    pub seasons: Vec<u32>,
+    pub diagnostics: RequestDiagnostics,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PendingRequestsResponse {
+    pub requests: Vec<PendingRequest>,
+    pub warnings: Vec<String>,
+}

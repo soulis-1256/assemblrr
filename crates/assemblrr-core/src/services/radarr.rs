@@ -364,11 +364,22 @@ impl RadarrClient for ReqwestRadarrClient {
     }
 
     async fn get_queue(&self) -> CoreResult<Vec<ArrQueueRecord>> {
-        let raw: RawQueuePage = self
-            .get_json("/api/v3/queue?page=1&pageSize=100&includeMovie=true")
-            .await?;
-        Ok(raw
-            .records
+        let mut records = Vec::new();
+        for page in 1.. {
+            let raw: RawQueuePage = self
+                .get_json(&format!(
+                    "/api/v3/queue?page={page}&pageSize=100&includeMovie=true"
+                ))
+                .await?;
+            if raw.records.is_empty() {
+                break;
+            }
+            records.extend(raw.records);
+            if records.len() >= raw.total_records {
+                break;
+            }
+        }
+        Ok(records
             .into_iter()
             .map(|r| ArrQueueRecord {
                 id: r.id,
@@ -500,7 +511,7 @@ impl RadarrClient for ReqwestRadarrClient {
     }
 
     async fn get_health(&self) -> CoreResult<Vec<ArrHealthCheck>> {
-        let raw: Vec<RawHealth> = self.get_json("/api/v3/health").await.unwrap_or_default();
+        let raw: Vec<RawHealth> = self.get_json("/api/v3/health").await?;
         Ok(raw
             .into_iter()
             .map(|h| ArrHealthCheck {
@@ -511,7 +522,7 @@ impl RadarrClient for ReqwestRadarrClient {
     }
 
     async fn indexer_count(&self) -> CoreResult<usize> {
-        let list: Vec<Value> = self.get_json("/api/v3/indexer").await.unwrap_or_default();
+        let list: Vec<Value> = self.get_json("/api/v3/indexer").await?;
         Ok(list
             .iter()
             .filter(|i| i.get("enable").and_then(|v| v.as_bool()).unwrap_or(true))
@@ -521,8 +532,7 @@ impl RadarrClient for ReqwestRadarrClient {
     async fn download_client_count(&self) -> CoreResult<usize> {
         let list: Vec<Value> = self
             .get_json("/api/v3/downloadclient")
-            .await
-            .unwrap_or_default();
+            .await?;
         Ok(list
             .iter()
             .filter(|c| c.get("enable").and_then(|v| v.as_bool()).unwrap_or(true))
@@ -530,7 +540,7 @@ impl RadarrClient for ReqwestRadarrClient {
     }
 
     async fn active_commands(&self) -> CoreResult<Vec<ArrCommand>> {
-        let list: Vec<RawCommand> = self.get_json("/api/v3/command").await.unwrap_or_default();
+        let list: Vec<RawCommand> = self.get_json("/api/v3/command").await?;
         Ok(list
             .into_iter()
             .filter(|c| {
@@ -539,9 +549,23 @@ impl RadarrClient for ReqwestRadarrClient {
                     "queued" | "started"
                 )
             })
-            .map(|c| ArrCommand {
-                name: c.name.unwrap_or_default(),
-                status: c.status.unwrap_or_default(),
+            .map(|c| {
+                let mut target_ids: Vec<u64> = c.body["movieIds"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_u64)
+                    .collect();
+                if let Some(id) = c.body["movieId"].as_u64() {
+                    if !target_ids.contains(&id) {
+                        target_ids.push(id);
+                    }
+                }
+                ArrCommand {
+                    target_ids,
+                    name: c.name.unwrap_or_default(),
+                    status: c.status.unwrap_or_default(),
+                }
             })
             .collect())
     }
@@ -575,6 +599,8 @@ struct RawMovie {
 
 #[derive(Deserialize)]
 struct RawQueuePage {
+    #[serde(default, rename = "totalRecords")]
+    total_records: usize,
     #[serde(default)]
     records: Vec<RawQueueRecord>,
 }
@@ -609,6 +635,8 @@ struct RawHealth {
 
 #[derive(Deserialize)]
 struct RawCommand {
+    #[serde(default)]
+    body: Value,
     name: Option<String>,
     status: Option<String>,
 }

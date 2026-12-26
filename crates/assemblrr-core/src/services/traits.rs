@@ -256,6 +256,8 @@ pub struct ArrHealthCheck {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArrCommand {
+    /// Local movie or series IDs explicitly targeted by the command.
+    pub target_ids: Vec<u64>,
     pub name: String,
     pub status: String,
 }
@@ -304,6 +306,7 @@ pub struct SonarrSeason {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SonarrSeries {
+    pub tmdb_id: Option<u64>,
     pub id: u64,
     pub tvdb_id: u64,
     pub title: String,
@@ -367,6 +370,7 @@ pub trait SonarrClient: Send + Sync {
         seasons: &[u32],
     ) -> CoreResult<()>;
     async fn delete_queue_item(&self, queue_id: u64, remove_from_client: bool) -> CoreResult<()>;
+    async fn unmonitor_seasons(&self, series_id: u64, seasons: &[u32]) -> CoreResult<()>;
     async fn delete_series(&self, series_id: u64, delete_files: bool) -> CoreResult<()>;
     async fn check_health(&self) -> CoreResult<()>;
     async fn get_health(&self) -> CoreResult<Vec<ArrHealthCheck>> {

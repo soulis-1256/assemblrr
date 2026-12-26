@@ -11,6 +11,21 @@ use crate::services::traits::{
     SonarrSeason, SonarrSeries,
 };
 
+fn validate_seasons(series: &Value, requested: &[u32]) -> CoreResult<()> {
+    let rows = series["seasons"].as_array().ok_or_else(|| CoreError::Upstream {
+        service: "sonarr".into(),
+        message: "Series has no season data".into(),
+    })?;
+    for &number in requested {
+        if !rows.iter().any(|row| row["seasonNumber"].as_u64() == Some(u64::from(number))) {
+            return Err(CoreError::Validation(format!(
+                "Sonarr has no season {number} for this series. Check its season numbering."
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub struct ReqwestSonarrClient {
     http: Client,
     base_url: String,
@@ -357,11 +372,22 @@ impl SonarrClient for ReqwestSonarrClient {
     }
 
     async fn get_queue(&self) -> CoreResult<Vec<ArrQueueRecord>> {
-        let raw: RawQueuePage = self
-            .get_json("/api/v3/queue?page=1&pageSize=100&includeSeries=true")
-            .await?;
-        Ok(raw
-            .records
+        let mut records = Vec::new();
+        for page in 1.. {
+            let raw: RawQueuePage = self
+                .get_json(&format!(
+                    "/api/v3/queue?page={page}&pageSize=100&includeSeries=true"
+                ))
+                .await?;
+            if raw.records.is_empty() {
+                break;
+            }
+            records.extend(raw.records);
+            if records.len() >= raw.total_records {
+                break;
+            }
+        }
+        Ok(records
             .into_iter()
             .map(|r| ArrQueueRecord {
                 id: r.id,
@@ -369,7 +395,7 @@ impl SonarrClient for ReqwestSonarrClient {
                 movie_id: None,
                 series_id: r.series_id,
                 episode_id: r.episode_id,
-                tmdb_id: None,
+                tmdb_id: r.series.as_ref().and_then(|s| s.tmdb_id).filter(|id| *id != 0),
                 tvdb_id: r.series.as_ref().map(|s| s.tvdb_id),
                 title: r.title.unwrap_or_else(|| "TV download".to_string()),
                 status: r.status.unwrap_or_else(|| "queued".to_string()),
@@ -396,6 +422,9 @@ impl SonarrClient for ReqwestSonarrClient {
         quality_profile_id: u64,
         root_folder_path: &str,
     ) -> CoreResult<SonarrSeries> {
+        if let Some(requested) = seasons {
+            validate_seasons(&lookup_json, requested)?;
+        }
         if let Some(obj) = lookup_json.as_object_mut() {
             obj.remove("id");
             obj.remove("statistics");
@@ -461,6 +490,7 @@ impl SonarrClient for ReqwestSonarrClient {
         let mut raw: Value = self
             .get_json(&format!("/api/v3/series/{series_id}"))
             .await?;
+        validate_seasons(&raw, seasons)?;
         if let Some(obj) = raw.as_object_mut() {
             obj.insert("monitored".to_string(), json!(true));
             if let Some(arr) = obj.get_mut("seasons").and_then(|v| v.as_array_mut()) {
@@ -475,12 +505,12 @@ impl SonarrClient for ReqwestSonarrClient {
                 }
             }
         }
-        let _ = self
+        self
             .put_json(&format!("/api/v3/series/{series_id}"), &raw)
-            .await;
+            .await?;
 
         for &season in seasons {
-            let _ = self
+            self
                 .post_json(
                     "/api/v3/command",
                     &json!({
@@ -489,7 +519,7 @@ impl SonarrClient for ReqwestSonarrClient {
                         "seasonNumber": season,
                     }),
                 )
-                .await;
+                .await?;
         }
         Ok(())
     }
@@ -516,6 +546,31 @@ impl SonarrClient for ReqwestSonarrClient {
                 message: format!("delete queue HTTP {status}: {text}"),
             });
         }
+        Ok(())
+    }
+
+    async fn unmonitor_seasons(&self, series_id: u64, seasons: &[u32]) -> CoreResult<()> {
+        let path = format!("/api/v3/series/{series_id}");
+        let mut raw: Value = self.get_json(&path).await?;
+        let rows = raw["seasons"].as_array_mut().ok_or_else(|| CoreError::Upstream {
+            service: "sonarr".into(),
+            message: "Series has no season data".into(),
+        })?;
+        if seasons.is_empty() && rows.iter().any(|row| row["monitored"] == true) {
+            return Err(CoreError::Conflict("Season selection changed. Refresh Requests.".into()));
+        }
+        for number in seasons {
+            let row = rows.iter_mut()
+                .find(|row| row["seasonNumber"].as_u64() == Some(u64::from(*number)))
+                .ok_or_else(|| CoreError::Conflict("Season list changed. Refresh requests.".into()))?;
+            row["monitored"] = json!(false);
+        }
+        if !rows.iter().any(|row| {
+            row["seasonNumber"].as_u64().is_some_and(|n| n > 0) && row["monitored"] == true
+        }) {
+            raw["monitored"] = json!(false);
+        }
+        self.put_json(&path, &raw).await?;
         Ok(())
     }
 
@@ -551,7 +606,7 @@ impl SonarrClient for ReqwestSonarrClient {
     }
 
     async fn get_health(&self) -> CoreResult<Vec<ArrHealthCheck>> {
-        let raw: Vec<RawHealth> = self.get_json("/api/v3/health").await.unwrap_or_default();
+        let raw: Vec<RawHealth> = self.get_json("/api/v3/health").await?;
         Ok(raw
             .into_iter()
             .map(|h| ArrHealthCheck {
@@ -562,7 +617,7 @@ impl SonarrClient for ReqwestSonarrClient {
     }
 
     async fn indexer_count(&self) -> CoreResult<usize> {
-        let list: Vec<Value> = self.get_json("/api/v3/indexer").await.unwrap_or_default();
+        let list: Vec<Value> = self.get_json("/api/v3/indexer").await?;
         Ok(list
             .iter()
             .filter(|i| i.get("enable").and_then(|v| v.as_bool()).unwrap_or(true))
@@ -572,8 +627,7 @@ impl SonarrClient for ReqwestSonarrClient {
     async fn download_client_count(&self) -> CoreResult<usize> {
         let list: Vec<Value> = self
             .get_json("/api/v3/downloadclient")
-            .await
-            .unwrap_or_default();
+            .await?;
         Ok(list
             .iter()
             .filter(|c| c.get("enable").and_then(|v| v.as_bool()).unwrap_or(true))
@@ -581,11 +635,12 @@ impl SonarrClient for ReqwestSonarrClient {
     }
 
     async fn active_commands(&self) -> CoreResult<Vec<ArrCommand>> {
-        let list: Vec<RawCommand> = self.get_json("/api/v3/command").await.unwrap_or_default();
+        let list: Vec<RawCommand> = self.get_json("/api/v3/command").await?;
         Ok(list
             .into_iter()
             .filter(|c| matches!(c.status.as_deref().unwrap_or(""), "queued" | "started"))
             .map(|c| ArrCommand {
+                target_ids: c.body["seriesId"].as_u64().into_iter().collect(),
                 name: c.name.unwrap_or_default(),
                 status: c.status.unwrap_or_default(),
             })
@@ -626,6 +681,7 @@ struct RawSeason {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawSeries {
+    tmdb_id: Option<u64>,
     id: u64,
     tvdb_id: u64,
     title: String,
@@ -639,6 +695,7 @@ impl From<RawSeries> for SonarrSeries {
     fn from(raw: RawSeries) -> Self {
         Self {
             id: raw.id,
+            tmdb_id: raw.tmdb_id.filter(|id| *id != 0),
             tvdb_id: raw.tvdb_id,
             title: raw.title,
             monitored: raw.monitored,
@@ -666,6 +723,8 @@ impl From<RawSeries> for SonarrSeries {
 
 #[derive(Deserialize)]
 struct RawQueuePage {
+    #[serde(default, rename = "totalRecords")]
+    total_records: usize,
     #[serde(default)]
     records: Vec<RawQueueRecord>,
 }
@@ -673,6 +732,7 @@ struct RawQueuePage {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawQueueSeries {
+    tmdb_id: Option<u64>,
     tvdb_id: u64,
 }
 
@@ -701,6 +761,20 @@ struct RawHealth {
 
 #[derive(Deserialize)]
 struct RawCommand {
+    #[serde(default)]
+    body: Value,
     name: Option<String>,
     status: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reject_unmatched_seasons_before_sending_a_request() {
+        let series = json!({"seasons": [{"seasonNumber": 2025}, {"seasonNumber": 2026}]});
+        assert!(validate_seasons(&series, &[2025, 2026]).is_ok());
+        assert!(matches!(validate_seasons(&series, &[2025, 1]), Err(CoreError::Validation(_))));
+    }
 }

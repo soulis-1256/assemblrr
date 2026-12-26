@@ -54,7 +54,11 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/catalog/search", get(routes::catalog::search))
         .route("/v1/catalog/movie/{tmdb_id}", get(routes::catalog::movie_detail))
         .route("/v1/catalog/tv/{tmdb_id}", get(routes::catalog::tv_detail))
-        .route("/v1/requests", post(routes::requests::create_request))
+        .route(
+            "/v1/requests",
+            get(routes::requests::list_requests).post(routes::requests::create_request),
+        )
+        .route("/v1/requests/{id}/search", post(routes::requests::retry_pending))
         .route("/v1/requests/search", post(routes::requests::retry_search))
         .route("/v1/requests/{id}", delete(routes::requests::cancel_request))
         .route("/v1/downloads", get(routes::requests::list_downloads))
