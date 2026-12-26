@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use assemblrr_protocol::{SetupAnswers, SetupSchemaResponse, VerifyStepResponse, WsEvent};
 
+use super::PendingApply;
 use crate::compose::{
     ensure_config_directories, ensure_media_directories, materialize_compose_files,
 };
@@ -230,8 +231,8 @@ pub fn config_from_answers(
         },
         account: AccountConfig {
             username,
-            puid: current_uid(),
-            pgid: current_gid(),
+            puid: existing.map(|c| c.account.puid).unwrap_or_else(current_uid),
+            pgid: existing.map(|c| c.account.pgid).unwrap_or_else(current_gid),
             timezone,
         },
         media: MediaConfig {
@@ -266,7 +267,7 @@ pub struct SecretChanges {
     pub vpn_secret_changed: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ApplyPlan {
     pub full_bootstrap: bool,
     pub vpn_changed: bool,
@@ -332,11 +333,8 @@ pub fn compute_apply_plan(
     let features_changed = prev.features != next.features;
     let bazarr_port_changed = prev.endpoints.bazarr_url != next.endpoints.bazarr_url;
 
-    let compose_up_all = paths_changed
-        || timezone_changed
-        || vpn_changed
-        || features_changed
-        || bazarr_port_changed;
+    let compose_up_all =
+        paths_changed || timezone_changed || vpn_changed || features_changed || bazarr_port_changed;
 
     let recreate_services = if !compose_up_all && gpu_changed {
         vec!["jellyfin".to_string()]
@@ -399,6 +397,43 @@ async fn wait_bazarr_api_key(install_dir: &Path) -> Option<String> {
     None
 }
 
+/// Keep local Compose inputs retryable when startup or the VPN gate fails.
+/// Once service wiring begins, external services may already use new credentials.
+#[derive(Default)]
+struct PendingInputs(Vec<(PathBuf, Option<String>)>);
+
+impl PendingInputs {
+    fn capture(&mut self, path: PathBuf) -> CoreResult<()> {
+        let previous = match fs::read_to_string(&path) {
+            Ok(value) => Some(value),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => return Err(err.into()),
+        };
+        self.0.push((path, previous));
+        Ok(())
+    }
+
+    fn commit(&mut self) {
+        self.0.clear();
+    }
+}
+
+impl Drop for PendingInputs {
+    fn drop(&mut self) {
+        for (path, previous) in &self.0 {
+            let result = match previous {
+                Some(value) if fs::read_to_string(path).as_ref().ok() == Some(value) => continue,
+                Some(value) => write_private_file(path, value),
+                None if path.exists() => fs::remove_file(path).map_err(CoreError::from),
+                None => continue,
+            };
+            if let Err(err) = result {
+                tracing::error!(?path, %err, "Failed to restore setup input");
+            }
+        }
+    }
+}
+
 pub async fn apply_setup(
     config_path: &Path,
     schema: &SetupSchemaResponse,
@@ -407,17 +442,31 @@ pub async fn apply_setup(
     start_stack: bool,
     docker: &dyn DockerRunner,
     events: &EventBus,
-) -> CoreResult<Config> {
+) -> CoreResult<(Config, Vec<String>)> {
+    let job = begin_setup(config_path, schema, answers, existing, start_stack, None)?;
+    run_setup(config_path, job, start_stack, docker, events).await
+}
+
+/// Validate and durably record the target before the daemon acknowledges an apply.
+pub fn begin_setup(
+    config_path: &Path,
+    schema: &SetupSchemaResponse,
+    answers: &SetupAnswers,
+    existing: Option<&Config>,
+    start_stack: bool,
+    replace_id: Option<&str>,
+) -> CoreResult<PendingApply> {
+    let previous = PendingApply::load(config_path)?;
+    if previous.as_ref().map(PendingApply::id) != replace_id || (!start_stack && previous.is_some())
+    {
+        return Err(CoreError::Conflict(
+            "Review pending changes before replacing them.".into(),
+        ));
+    }
     let field_errors = validate_answers(schema, answers, None);
     if !field_errors.is_empty() {
         return Err(CoreError::FieldValidation(field_errors));
     }
-
-    events.publish(WsEvent::SetupPhase {
-        phase: "config".to_string(),
-        message: "Writing typed config.toml, secrets, and qBittorrent pre-config…".to_string(),
-        progress_percent: 10,
-    });
 
     let mut cfg = config_from_answers(answers, existing)?;
     // Preserve previous installed status during reconfigure so a failed mid-flight apply
@@ -428,19 +477,16 @@ pub async fn apply_setup(
     fs::create_dir_all(&secrets_dir)?;
     set_dir_mode_0700(&secrets_dir);
 
-    // Snapshot previous credentials, VPN secrets & Jellyfin admin API key BEFORE writing
-    // new secret files so reconfiguring updates credentials cleanly in place and diffs accurately.
-    let prev_username = read_trimmed_file(&secrets_dir.join("auth_username.txt"));
+    // Compute the plan before changing any credential files.
+    let prev_username = read_trimmed_file(&secrets_dir.join("auth_username.txt")).or_else(|| {
+        existing
+            .filter(|c| c.paths.install_dir == cfg.paths.install_dir)
+            .map(|c| c.account.username.clone())
+    });
     let prev_password = read_trimmed_file(&secrets_dir.join("auth_password.txt"));
     let prev_wg_key = read_trimmed_file(&secrets_dir.join("wireguard_private_key.txt"));
     let prev_ovpn_user = read_trimmed_file(&secrets_dir.join("openvpn_user.txt"));
     let prev_ovpn_pass = read_trimmed_file(&secrets_dir.join("openvpn_password.txt"));
-    let prev_jf_api_key = read_trimmed_file(&secrets_dir.join("jellyfin_api_key.txt"));
-    let prev_creds: Option<(&str, &str)> = match (prev_username.as_deref(), prev_password.as_deref()) {
-        (Some(u), Some(p)) if !u.is_empty() && !p.is_empty() => Some((u, p)),
-        _ => None,
-    };
-
     let secret_changes = SecretChanges {
         password_changed: secret_value_changed(
             answers.get_str("auth_password"),
@@ -459,7 +505,65 @@ pub async fn apply_setup(
             )),
     };
 
-    write_private_file(&secrets_dir.join("auth_username.txt"), &cfg.account.username)?;
+    let prior = if secret_changes.password_changed
+        || prev_username
+            .as_ref()
+            .is_some_and(|u| u != &cfg.account.username)
+    {
+        prev_username.zip(prev_password)
+    } else {
+        None
+    };
+    // A first install can have live, configured services before it is marked
+    // installed. Diff an edited target against that checkpoint too.
+    let baseline = previous
+        .as_ref()
+        .and_then(PendingApply::prepared_target)
+        .cloned()
+        .map(|mut c| {
+            c.installed = true;
+            c
+        });
+    let plan = compute_apply_plan(baseline.as_ref().or(existing), &cfg, &secret_changes);
+    let job = PendingApply::new(cfg, plan, answers, prior, previous);
+    if start_stack {
+        // Persist intent before the first secret or Compose input changes.
+        job.save(config_path)?;
+    }
+    Ok(job)
+}
+
+async fn prepare_stack(
+    config_path: &Path,
+    job: &mut PendingApply,
+    start_stack: bool,
+    docker: &dyn DockerRunner,
+    events: &EventBus,
+) -> CoreResult<()> {
+    let mut cfg = job.target.clone();
+    let mut plan = job.plan.clone();
+    let answers = &job.inputs;
+    let secrets_dir = cfg.secrets_dir();
+    let mut pending = PendingInputs::default();
+    if cfg.installed {
+        pending.capture(cfg.paths.install_dir.join(".env"))?;
+        pending.capture(secrets_dir.join("auth_username.txt"))?;
+        pending.capture(secrets_dir.join("auth_password.txt"))?;
+        if cfg.vpn.enabled {
+            for name in [
+                "wireguard_private_key.txt",
+                "openvpn_user.txt",
+                "openvpn_password.txt",
+            ] {
+                pending.capture(secrets_dir.join(name))?;
+            }
+        }
+    }
+
+    write_private_file(
+        &secrets_dir.join("auth_username.txt"),
+        &cfg.account.username,
+    )?;
     write_secret_preserving_existing(
         &secrets_dir.join("auth_password.txt"),
         answers.get_str("auth_password"),
@@ -480,17 +584,11 @@ pub async fn apply_setup(
         )?;
     }
 
-    let effective_password = answers
-        .get_str("auth_password")
-        .filter(|p| !p.is_empty())
-        .map(ToOwned::to_owned)
-        .or_else(|| read_trimmed_file(&secrets_dir.join("auth_password.txt")))
-        .unwrap_or_default();
+    let effective_password = read_trimmed_file(&secrets_dir.join("auth_password.txt"))
+        .ok_or_else(|| CoreError::Validation("Missing account password".into()))?;
 
     ensure_config_directories(&cfg.paths.install_dir)?;
     ensure_media_directories(&cfg.paths.media_dir)?;
-
-    let mut plan = compute_apply_plan(existing, &cfg, &secret_changes);
 
     // If Bazarr's configured host port (default 6767) is already bound by a non-Bazarr
     // host process (e.g., Paseo on :6767), automatically pick a free fallback port so
@@ -502,7 +600,8 @@ pub async fn apply_setup(
             .await
             .is_some_and(|s| s == "healthy" || s == "starting" || s == "running");
         if !bazarr_running && std::net::TcpListener::bind(("0.0.0.0", current_port)).is_err() {
-            if let Some(free_port) = (current_port.saturating_add(1)..=current_port.saturating_add(20))
+            if let Some(free_port) = (current_port.saturating_add(1)
+                ..=current_port.saturating_add(20))
                 .find(|&p| std::net::TcpListener::bind(("0.0.0.0", p)).is_ok())
             {
                 cfg.endpoints.bazarr_url = format!("http://127.0.0.1:{free_port}");
@@ -518,19 +617,26 @@ pub async fn apply_setup(
         }
     }
 
+    if start_stack {
+        job.target = cfg.clone();
+        job.plan = plan.clone();
+        job.save(config_path)?;
+    }
     if plan.full_bootstrap || plan.wire_qbit {
-        let _ = write_qbit_preconf(
+        write_qbit_preconf(
             &cfg.paths.install_dir,
             &cfg.account.username,
             &effective_password,
             cfg.vpn.enabled,
-        );
+        )?;
     }
 
     let compose_files = materialize_compose_files(&cfg)?;
-    cfg.save(config_path)?;
-
-    let mut warnings: Vec<String> = Vec::new();
+    // First installs can resume from a partial config. Settings edits must
+    // keep the last successful config as the baseline for retries.
+    if plan.full_bootstrap {
+        cfg.save(config_path)?;
+    }
 
     if start_stack {
         // Early VPN gate (parity with assemblrr v1): when VPN is enabled and either
@@ -574,7 +680,10 @@ pub async fn apply_setup(
                         break;
                     }
                     Some("exited") | Some("dead") => {
-                        let logs = docker.container_logs("gluetun", 40).await.unwrap_or_default();
+                        let logs = docker
+                            .container_logs("gluetun", 40)
+                            .await
+                            .unwrap_or_default();
                         return Err(CoreError::Docker(format!(
                             "Gluetun VPN container exited before becoming healthy — aborting setup.\n{logs}"
                         )));
@@ -594,7 +703,10 @@ pub async fn apply_setup(
             }
 
             if !gluetun_healthy {
-                let logs = docker.container_logs("gluetun", 40).await.unwrap_or_default();
+                let logs = docker
+                    .container_logs("gluetun", 40)
+                    .await
+                    .unwrap_or_default();
                 return Err(CoreError::Docker(format!(
                     "Gluetun VPN failed to become healthy within 60s — aborting setup so no services start without VPN.\n{logs}"
                 )));
@@ -662,7 +774,10 @@ pub async fn apply_setup(
 
             // Wait briefly for core containers to boot
             for attempt in 1..=20 {
-                if let Ok(rows) = docker.compose_ps(&cfg.paths.install_dir, &compose_files).await {
+                if let Ok(rows) = docker
+                    .compose_ps(&cfg.paths.install_dir, &compose_files)
+                    .await
+                {
                     let st = crate::docker::build_stack_status(Some(&cfg), true, &rows);
                     for svc in &st.services {
                         events.publish(WsEvent::SetupService {
@@ -706,7 +821,11 @@ pub async fn apply_setup(
                 });
             }
             docker
-                .compose_up(&cfg.paths.install_dir, &compose_files, &plan.recreate_services)
+                .compose_up(
+                    &cfg.paths.install_dir,
+                    &compose_files,
+                    &plan.recreate_services,
+                )
                 .await?;
             for _ in 0..15 {
                 let mut all_ready = true;
@@ -723,6 +842,50 @@ pub async fn apply_setup(
             }
         }
 
+        job.startup_done(config_path)?;
+    } else {
+        cfg.installed = true;
+        cfg.save(config_path)?;
+    }
+    pending.commit();
+    Ok(())
+}
+
+pub async fn run_setup(
+    config_path: &Path,
+    mut job: PendingApply,
+    start_stack: bool,
+    docker: &dyn DockerRunner,
+    events: &EventBus,
+) -> CoreResult<(Config, Vec<String>)> {
+    events.publish(WsEvent::SetupPhase {
+        phase: if job.prepared { "resume" } else { "config" }.into(),
+        message: if job.prepared {
+            "Resuming unfinished changes…"
+        } else {
+            "Preparing configuration and services…"
+        }
+        .into(),
+        progress_percent: 10,
+    });
+    for service in job.status().completed {
+        events.publish(WsEvent::SetupService {
+            service,
+            state: "ready".into(),
+            detail: Some("Already applied".into()),
+        });
+    }
+    if !job.prepared {
+        prepare_stack(config_path, &mut job, start_stack, docker, events).await?;
+    }
+    let mut cfg = job.target.clone();
+    let plan = job.plan.clone();
+    let mut warnings: Vec<String> = Vec::new();
+    if start_stack {
+        let secrets_dir = cfg.secrets_dir();
+        let effective_password = read_trimmed_file(&secrets_dir.join("auth_password.txt"))
+            .ok_or_else(|| CoreError::Validation("Missing account password".into()))?;
+        let prev_jf_api_key = read_trimmed_file(&secrets_dir.join("jellyfin_api_key.txt"));
         let qbit_host = if cfg.vpn.enabled {
             "gluetun"
         } else {
@@ -750,13 +913,16 @@ pub async fn apply_setup(
                     &cfg.paths.install_dir,
                     &cfg.account.username,
                     &effective_password,
-                    prev_creds,
+                    job.qbit_login
+                        .as_ref()
+                        .map(|(u, p)| (u.as_str(), p.as_str())),
                     cfg.vpn.enabled,
                     docker,
                 )
                 .await
             {
                 Ok(()) => {
+                    job.done(config_path, "qbittorrent")?;
                     events.publish(WsEvent::SetupService {
                         service: "qbittorrent".to_string(),
                         state: "ready".to_string(),
@@ -816,6 +982,7 @@ pub async fn apply_setup(
                 };
                 match wire_res {
                     Ok(()) => {
+                        job.done(config_path, "radarr")?;
                         events.publish(WsEvent::SetupService {
                             service: "radarr".to_string(),
                             state: "ready".to_string(),
@@ -873,6 +1040,7 @@ pub async fn apply_setup(
                 };
                 match wire_res {
                     Ok(()) => {
+                        job.done(config_path, "sonarr")?;
                         events.publish(WsEvent::SetupService {
                             service: "sonarr".to_string(),
                             state: "ready".to_string(),
@@ -909,12 +1077,17 @@ pub async fn apply_setup(
                     state: "configuring".to_string(),
                     detail: Some("syncing Radarr/Sonarr apps & indexers".to_string()),
                 });
-                let prowlarr = ReqwestProwlarrClient::new(&cfg.endpoints.prowlarr_url, prowlarr_key);
+                let prowlarr =
+                    ReqwestProwlarrClient::new(&cfg.endpoints.prowlarr_url, prowlarr_key);
                 let mut prowlarr_ok = true;
                 if let Err(e) = prowlarr.wait_ready().await {
                     warnings.push(format!("Prowlarr not ready: {e}"));
                     prowlarr_ok = false;
                 } else {
+                    if radarr_key.is_none() || sonarr_key.is_none() {
+                        prowlarr_ok = false;
+                        warnings.push("Prowlarr needs Radarr and Sonarr API keys".into());
+                    }
                     let _ = prowlarr.set_app_profile_min_seeders(0).await;
                     if let Err(e) = prowlarr
                         .wire_arr_applications(radarr_key.as_deref(), sonarr_key.as_deref())
@@ -924,9 +1097,14 @@ pub async fn apply_setup(
                         prowlarr_ok = false;
                     }
                     if let Err(e) = prowlarr.sync_gluetun_proxy(cfg.vpn.enabled).await {
+                        prowlarr_ok = false;
                         warnings.push(format!("Prowlarr Gluetun proxy warning: {e}"));
                     }
-                    if let Err(e) = prowlarr.sync_byparr_proxy(cfg.features.byparr_enabled).await {
+                    if let Err(e) = prowlarr
+                        .sync_byparr_proxy(cfg.features.byparr_enabled)
+                        .await
+                    {
+                        prowlarr_ok = false;
                         warnings.push(format!("Prowlarr Byparr proxy warning: {e}"));
                     }
                     let mut enabled_idx_count = 0usize;
@@ -940,6 +1118,7 @@ pub async fn apply_setup(
                     {
                         Ok(res) => {
                             enabled_idx_count = res.enabled_count;
+                            prowlarr_ok &= res.warnings.is_empty();
                             warnings.extend(res.warnings);
                         }
                         Err(e) => {
@@ -947,9 +1126,13 @@ pub async fn apply_setup(
                             prowlarr_ok = false;
                         }
                     }
-                    let _ = prowlarr
+                    if let Err(e) = prowlarr
                         .set_forms_auth(&cfg.account.username, &effective_password)
-                        .await;
+                        .await
+                    {
+                        warnings.push(format!("Prowlarr account update failed: {e}"));
+                        prowlarr_ok = false;
+                    }
 
                     // Allow Prowlarr's ApplicationIndexerSync to push indexers into Radarr/Sonarr
                     tokio::time::sleep(Duration::from_secs(2)).await;
@@ -968,11 +1151,15 @@ pub async fn apply_setup(
                         )),
                     });
                 }
-                if !prowlarr_ok {
+                if prowlarr_ok {
+                    job.done(config_path, "prowlarr")?;
+                } else {
                     events.publish(WsEvent::SetupService {
                         service: "prowlarr".to_string(),
                         state: "warning".to_string(),
-                        detail: Some("partial Prowlarr sync — check Stack → Indexers".to_string()),
+                        detail: Some(
+                            "partial Prowlarr sync — check Settings → Indexers".to_string(),
+                        ),
                     });
                 }
             } else {
@@ -1007,7 +1194,9 @@ pub async fn apply_setup(
                         .wire_initial_setup(
                             &cfg.account.username,
                             &effective_password,
-                            prev_creds,
+                            job.jellyfin_login
+                                .as_ref()
+                                .map(|(u, p)| (u.as_str(), p.as_str())),
                             prev_jf_api_key.as_deref(),
                             &cfg.media.subtitle_language,
                             &cfg.media.gpu_transcoding,
@@ -1015,16 +1204,32 @@ pub async fn apply_setup(
                         )
                         .await
                     {
-                        Ok(api_key) => {
-                            write_private_file(&secrets_dir.join("jellyfin_api_key.txt"), &api_key)?;
+                        Ok((api_key, preferences)) => {
+                            write_private_file(
+                                &secrets_dir.join("jellyfin_api_key.txt"),
+                                &api_key,
+                            )?;
                             jellyfin_api_key = Some(api_key);
+                            // The login is verified even when a preference needs another attempt.
+                            job.jellyfin_login = None;
+                            let ready = preferences.is_empty();
+                            if ready {
+                                job.done(config_path, "jellyfin")?;
+                            } else {
+                                job.save(config_path)?;
+                                warnings.extend(preferences);
+                            }
                             events.publish(WsEvent::SetupService {
                                 service: "jellyfin".to_string(),
-                                state: "ready".to_string(),
-                                detail: Some(format!(
-                                    "Account, libraries, API key & {} GPU ready",
-                                    cfg.media.gpu_transcoding
-                                )),
+                                state: if ready { "ready" } else { "warning" }.into(),
+                                detail: Some(if ready {
+                                    format!(
+                                        "Account, libraries, API key & {} GPU ready",
+                                        cfg.media.gpu_transcoding
+                                    )
+                                } else {
+                                    "Account ready. Preferences need another attempt.".into()
+                                }),
                             });
                             wired = true;
                             break;
@@ -1036,8 +1241,7 @@ pub async fn apply_setup(
                                 detail: Some(msg.clone()),
                             });
                             return Err(CoreError::Unauthorized(format!(
-                                "Jellyfin already completed setup with different credentials ({msg}). Enter your existing Jellyfin password or reset {}/config/jellyfin.",
-                                cfg.paths.install_dir.display()
+                                "Jellyfin rejected the account update ({msg}). Review the account credentials or retry when Jellyfin is ready."
                             )));
                         }
                         Err(err) => {
@@ -1083,10 +1287,21 @@ pub async fn apply_setup(
                 events.publish(WsEvent::SetupService {
                     service: "bazarr".to_string(),
                     state: "configuring".to_string(),
-                    detail: Some("linking Sonarr, Radarr, Jellyfin & subtitle providers".to_string()),
+                    detail: Some(
+                        "linking Sonarr, Radarr, Jellyfin & subtitle providers".to_string(),
+                    ),
                 });
                 let bazarr = ReqwestBazarrClient::new(&cfg.endpoints.bazarr_url, bazarr_key);
                 let res = match bazarr.wait_ready().await {
+                    Ok(())
+                        if radarr_key.is_none()
+                            || sonarr_key.is_none()
+                            || jellyfin_api_key.is_none() =>
+                    {
+                        Err(CoreError::Validation(
+                            "Bazarr needs Radarr, Sonarr and Jellyfin API keys".into(),
+                        ))
+                    }
                     Ok(()) => {
                         bazarr
                             .wire_bazarr(
@@ -1105,6 +1320,7 @@ pub async fn apply_setup(
                 };
                 match res {
                     Ok(()) => {
+                        job.done(config_path, "bazarr")?;
                         events.publish(WsEvent::SetupService {
                             service: "bazarr".to_string(),
                             state: "ready".to_string(),
@@ -1134,8 +1350,7 @@ pub async fn apply_setup(
         if plan.sync_recyclarr {
             events.publish(WsEvent::SetupPhase {
                 phase: "wiring".to_string(),
-                message: "Syncing Recyclarr TRaSH quality profiles to Radarr & Sonarr…"
-                    .to_string(),
+                message: "Syncing Recyclarr TRaSH quality profiles to Radarr & Sonarr…".to_string(),
                 progress_percent: 95,
             });
             if let (Some(rk), Some(sk)) = (radarr_key.as_deref(), sonarr_key.as_deref()) {
@@ -1144,22 +1359,10 @@ pub async fn apply_setup(
                     state: "configuring".to_string(),
                     detail: Some("running TRaSH Guides recyclarr sync".to_string()),
                 });
-                match sync_recyclarr(&cfg.paths.install_dir, rk, sk, docker).await {
-                    Ok(()) => {
-                        events.publish(WsEvent::SetupService {
-                            service: "recyclarr".to_string(),
-                            state: "ready".to_string(),
-                            detail: Some("TRaSH quality profiles synced".to_string()),
-                        });
-                    }
-                    Err(e) => {
-                        warnings.push(format!("Recyclarr sync warning: {e}"));
-                        events.publish(WsEvent::SetupService {
-                            service: "recyclarr".to_string(),
-                            state: "warning".to_string(),
-                            detail: Some(e.to_string()),
-                        });
-                    }
+                let mut synced = true;
+                if let Err(e) = sync_recyclarr(&cfg.paths.install_dir, rk, sk, docker).await {
+                    synced = false;
+                    warnings.push(format!("Recyclarr sync warning: {e}"));
                 }
 
                 let (r_pref, r_fb) = quality_profile_target(
@@ -1173,11 +1376,34 @@ pub async fn apply_setup(
                     &cfg.media.quality_source,
                 );
                 if let Some(radarr) = &radarr_client {
-                    let _ = radarr.promote_quality_profile(r_pref, r_fb).await;
+                    if let Err(err) = radarr.promote_quality_profile(r_pref, r_fb).await {
+                        warnings.push(format!("Quality profile update failed: {err}"));
+                        synced = false;
+                    }
                 }
                 if let Some(sonarr) = &sonarr_client {
-                    let _ = sonarr.promote_quality_profile(s_pref, s_fb).await;
+                    if let Err(err) = sonarr.promote_quality_profile(s_pref, s_fb).await {
+                        warnings.push(format!("Quality profile update failed: {err}"));
+                        synced = false;
+                    }
                 }
+                if synced {
+                    job.done(config_path, "recyclarr")?;
+                }
+                events.publish(WsEvent::SetupService {
+                    service: "recyclarr".into(),
+                    state: if synced { "ready" } else { "warning" }.into(),
+                    detail: Some(
+                        if synced {
+                            "Quality profiles synced"
+                        } else {
+                            "Quality profiles need another attempt"
+                        }
+                        .into(),
+                    ),
+                });
+            } else {
+                warnings.push("Recyclarr needs Radarr and Sonarr API keys".into());
             }
         }
 
@@ -1200,7 +1426,10 @@ pub async fn apply_setup(
     }
 
     cfg.installed = true;
-    cfg.save(config_path)?;
+    if start_stack {
+        cfg.save(config_path)?;
+        job.finish(config_path)?;
+    }
 
     events.publish(WsEvent::SetupPhase {
         phase: "complete".to_string(),
@@ -1211,12 +1440,8 @@ pub async fn apply_setup(
         },
         progress_percent: 100,
     });
-    events.publish(WsEvent::SetupDone {
-        installed: true,
-        warnings,
-    });
-
-    Ok(cfg)
+    // The daemon emits setup.done after installing the new runtime clients.
+    Ok((cfg, warnings))
 }
 
 fn current_uid() -> u32 {

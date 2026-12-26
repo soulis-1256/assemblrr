@@ -478,12 +478,10 @@ impl CatalogEngine {
                     };
                     let ep_queue = sonarr_ep
                         .and_then(|se| queue_by_ep_id.get(&se.id).copied())
-                        .or_else(|| {
-                            if ep_monitored {
-                                unscoped_series_queue
-                            } else {
-                                None
-                            }
+                        .or(if ep_monitored {
+                            unscoped_series_queue
+                        } else {
+                            None
                         });
                     if season_queue.is_none() && ep_queue.is_some() {
                         season_queue = ep_queue;
@@ -550,12 +548,10 @@ impl CatalogEngine {
                     .iter()
                     .filter(|e| e.season_number == s.season_number)
                     .find_map(|e| queue_by_ep_id.get(&e.id).copied())
-                    .or_else(|| {
-                        if season_monitored || any_ep_requested {
-                            unscoped_series_queue
-                        } else {
-                            None
-                        }
+                    .or(if season_monitored || any_ep_requested {
+                        unscoped_series_queue
+                    } else {
+                        None
                     });
             }
 
@@ -691,7 +687,7 @@ impl CatalogEngine {
         let mut warnings = Vec::new();
         if indexer_count == 0 {
             warnings.push(
-                "No indexers synced to Radarr — open Stack → Manage Indexers to add sources."
+                "No indexers synced to Radarr — open Settings → Indexers to add sources."
                     .to_string(),
             );
         }
@@ -713,7 +709,7 @@ impl CatalogEngine {
                     "Radarr has no indexers and no download client configured.".to_string()
                 }
                 (true, false) => {
-                    "No indexers configured — open Stack → Manage Indexers so Radarr can find releases."
+                    "No indexers configured — open Settings → Indexers so Radarr can find releases."
                         .to_string()
                 }
                 (false, true) => {
@@ -842,7 +838,7 @@ impl CatalogEngine {
         let mut warnings = Vec::new();
         if indexer_count == 0 {
             warnings.push(
-                "No indexers synced to Sonarr — open Stack → Manage Indexers to add sources."
+                "No indexers synced to Sonarr — open Settings → Indexers to add sources."
                     .to_string(),
             );
         }
@@ -864,7 +860,7 @@ impl CatalogEngine {
                     "Sonarr has no indexers and no download client configured.".to_string()
                 }
                 (true, false) => {
-                    "No indexers configured — open Stack → Manage Indexers so Sonarr can find episodes."
+                    "No indexers configured — open Settings → Indexers so Sonarr can find episodes."
                         .to_string()
                 }
                 (false, true) => {

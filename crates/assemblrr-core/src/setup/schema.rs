@@ -28,15 +28,17 @@ pub fn build_setup_schema_for_os(
     is_windows: bool,
 ) -> SetupSchemaResponse {
     let installed = existing.map(|c| c.installed).unwrap_or(false);
-    let has_saved_password = existing
-        .and_then(|c| read_trimmed_file(&c.secrets_dir().join("auth_password.txt")))
-        .is_some();
-    let has_saved_wg_key = existing
-        .and_then(|c| read_trimmed_file(&c.secrets_dir().join("wireguard_private_key.txt")))
-        .is_some();
-    let has_saved_ovpn_pass = existing
-        .and_then(|c| read_trimmed_file(&c.secrets_dir().join("openvpn_password.txt")))
-        .is_some();
+    // Compose creates empty files for the inactive VPN protocol. Only a
+    // nonempty saved credential can be omitted from a later settings edit.
+    let has_secret = |name: &str| {
+        existing
+            .and_then(|c| read_trimmed_file(&c.secrets_dir().join(name)))
+            .is_some()
+    };
+    let has_saved_password = has_secret("auth_password.txt");
+    let has_saved_wg_key = has_secret("wireguard_private_key.txt");
+    let has_saved_ovpn_user = has_secret("openvpn_user.txt");
+    let has_saved_ovpn_pass = has_secret("openvpn_password.txt");
 
     let default_user = existing
         .map(|c| c.account.username.clone())
@@ -100,7 +102,7 @@ pub fn build_setup_schema_for_os(
         SetupStep {
             id: "account".to_string(),
             title: "Cinema Account".to_string(),
-            description: "Single username and password wired across Jellyfin, Radarr, Sonarr, Prowlarr, Bazarr, and qBittorrent."
+            description: "Use one login for naelu and your local services."
                 .to_string(),
             presentation: None,
             verify_endpoint: Some("/v1/setup/verify/account".to_string()),
@@ -121,12 +123,13 @@ pub fn build_setup_schema_for_os(
                 SetupField {
                     id: "auth_password".to_string(),
                     label: "Password".to_string(),
-                    description: Some(
-                        "Stored user-only (0600) under secrets/. Leave empty when reconfiguring to keep your current password."
-                            .to_string(),
-                    ),
+                    description: Some(if has_saved_password {
+                        "Leave blank to keep your current password.".to_string()
+                    } else {
+                        "Choose a password for your local services.".to_string()
+                    }),
                     field_type: FieldType::Password,
-                    required: !installed && !has_saved_password,
+                    required: !has_saved_password,
                     secret: true,
                     visibility: FieldVisibility::Express,
                     default_value: None,
@@ -195,7 +198,7 @@ pub fn build_setup_schema_for_os(
             id: "quality".to_string(),
             title: "Quality & Hardware".to_string(),
             description:
-                "TRaSH Guides quality profiles synced via Recyclarr, plus Jellyfin GPU transcoding for TV/mobile devices."
+                "Choose the releases you prefer and how Jellyfin converts video for your devices."
                     .to_string(),
             presentation: Some("quality_cards".to_string()),
             verify_endpoint: None,
@@ -213,7 +216,7 @@ pub fn build_setup_schema_for_os(
                         SelectOption {
                             value: "4k".to_string(),
                             label: "4K HDR (2160p)".to_string(),
-                            description: Some("Best visual fidelity via Recyclarr TRaSH 4K profile.".to_string()),
+                            description: Some("Highest detail and larger files.".to_string()),
                         },
                         SelectOption {
                             value: "1080p".to_string(),
@@ -232,7 +235,7 @@ pub fn build_setup_schema_for_os(
                 SetupField {
                     id: "quality_source".to_string(),
                     label: "Movie Source Preference".to_string(),
-                    description: Some("Bluray + WEB allows remux/encode; WEB-DL keeps sizes compact.".to_string()),
+                    description: Some("Include Blu-ray releases or limit downloads to WEB-DL.".to_string()),
                     field_type: FieldType::Select,
                     required: true,
                     secret: false,
@@ -307,7 +310,7 @@ pub fn build_setup_schema_for_os(
         SetupStep {
             id: "subtitles".to_string(),
             title: "Subtitles (Bazarr)".to_string(),
-            description: "Choose subtitle languages for Bazarr and Jellyfin. Search and enable subtitle providers anytime in Stack → Subtitle Providers once running."
+            description: "Choose subtitle languages for Bazarr and Jellyfin. Search and enable subtitle providers anytime in Settings → Subtitles once running."
                 .to_string(),
             presentation: None,
             verify_endpoint: None,
@@ -418,9 +421,9 @@ pub fn build_setup_schema_for_os(
                 SetupField {
                     id: "wireguard_private_key".to_string(),
                     label: "WireGuard Private Key".to_string(),
-                    description: Some("Leave blank when reconfiguring to keep existing saved key.".to_string()),
+                    description: has_saved_wg_key.then(|| "Leave blank to keep your saved key.".to_string()),
                     field_type: FieldType::Password,
-                    required: !installed && !has_saved_wg_key,
+                    required: !has_saved_wg_key,
                     secret: true,
                     visibility: FieldVisibility::Express,
                     default_value: None,
@@ -444,10 +447,10 @@ pub fn build_setup_schema_for_os(
                 SetupField {
                     id: "openvpn_user".to_string(),
                     label: "OpenVPN Username".to_string(),
-                    description: None,
+                    description: has_saved_ovpn_user.then(|| "Leave blank to keep your saved username.".to_string()),
                     field_type: FieldType::Text,
-                    required: true,
-                    secret: false,
+                    required: !has_saved_ovpn_user,
+                    secret: true,
                     visibility: FieldVisibility::Express,
                     default_value: None,
                     options: vec![],
@@ -457,9 +460,9 @@ pub fn build_setup_schema_for_os(
                 SetupField {
                     id: "openvpn_password".to_string(),
                     label: "OpenVPN Password".to_string(),
-                    description: None,
+                    description: has_saved_ovpn_pass.then(|| "Leave blank to keep your saved password.".to_string()),
                     field_type: FieldType::Password,
-                    required: !installed && !has_saved_ovpn_pass,
+                    required: !has_saved_ovpn_pass,
                     secret: true,
                     visibility: FieldVisibility::Express,
                     default_value: None,
@@ -472,7 +475,7 @@ pub fn build_setup_schema_for_os(
         SetupStep {
             id: "sources".to_string(),
             title: "Optional Services".to_string(),
-            description: "Toggle optional Compose overlays. Once the stack starts, search and add Prowlarr indexers anytime in Stack → Manage Indexers."
+            description: "Choose extra services to start with your stack. After setup, add sources in Settings → Indexers."
                 .to_string(),
             presentation: None,
             verify_endpoint: None,

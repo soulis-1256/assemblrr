@@ -1,5 +1,4 @@
 use std::sync::Arc;
-use std::time::Duration;
 
 use assemblrr_protocol::HealthResponse;
 use axum::extract::{Query, State};
@@ -7,6 +6,7 @@ use axum::Json;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use crate::daemon::error::DaemonApiError;
 use crate::daemon::state::AppState;
 
 #[derive(Deserialize, Default)]
@@ -53,14 +53,14 @@ pub async fn daemon_ping(State(state): State<Arc<AppState>>) -> Json<Value> {
 }
 
 /// Authenticated graceful shutdown trigger used by `assemblrr daemon stop`.
-pub async fn daemon_shutdown(State(state): State<Arc<AppState>>) -> Json<Value> {
-    let shutdown_state = state.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(25)).await;
-        shutdown_state.request_shutdown();
-    });
-    Json(json!({
+pub async fn daemon_shutdown(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<Value>, DaemonApiError> {
+    // Setup runs outside the HTTP request. Graceful HTTP shutdown alone
+    // would drop its task halfway through updating the stack.
+    state.request_shutdown()?;
+    Ok(Json(json!({
         "ok": true,
         "message": "assemblrr daemon shutting down",
-    }))
+    })))
 }

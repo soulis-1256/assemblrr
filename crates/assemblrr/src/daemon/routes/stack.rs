@@ -87,10 +87,21 @@ pub async fn list_indexers(
     }
 }
 
+// These routes save a complete config. Resuming a prior snapshot would
+// silently discard those writes.
+fn ensure_no_pending_changes(state: &AppState) -> Result<(), DaemonApiError> {
+    if assemblrr_core::setup::PendingApply::load(&state.config_path)?.is_some() {
+        return Err(CoreError::Conflict("Finish pending settings changes first.".into()).into());
+    }
+    Ok(())
+}
+
 pub async fn update_indexers(
     State(state): State<Arc<AppState>>,
     Json(req): Json<UpdateIndexersRequest>,
 ) -> Result<Json<UpdateIndexersResponse>, DaemonApiError> {
+    let guard = state.try_stack_write()?;
+    ensure_no_pending_changes(&state)?;
     let mut cfg = state.current_config().await.ok_or_else(|| {
         CoreError::NotConfigured("Stack is not configured yet (complete setup first)".to_string())
     })?;
@@ -105,6 +116,7 @@ pub async fn update_indexers(
     cfg.media.selected_indexers = req.selected;
     cfg.save(&state.config_path)?;
     state.reload_config(cfg).await;
+    drop(guard);
 
     // Give Prowlarr a moment to push indexers to Radarr & Sonarr, then align minSeeders & health
     tokio::time::sleep(Duration::from_secs(2)).await;
@@ -161,6 +173,8 @@ pub async fn update_subtitle_providers(
     State(state): State<Arc<AppState>>,
     Json(req): Json<UpdateSubtitleProvidersRequest>,
 ) -> Result<Json<UpdateSubtitleProvidersResponse>, DaemonApiError> {
+    let guard = state.try_stack_write()?;
+    ensure_no_pending_changes(&state)?;
     let mut cfg = state.current_config().await.ok_or_else(|| {
         CoreError::NotConfigured("Stack is not configured yet (complete setup first)".to_string())
     })?;
@@ -172,6 +186,7 @@ pub async fn update_subtitle_providers(
     cfg.media.subtitle_providers = result.selected.clone();
     cfg.save(&state.config_path)?;
     state.reload_config(cfg).await;
+    drop(guard);
 
     Ok(Json(result))
 }
@@ -198,7 +213,7 @@ async fn stack_action(
     state: Arc<AppState>,
     action: &str,
 ) -> Result<Json<StackActionResponse>, DaemonApiError> {
-    let _guard = state.setup_lock.lock().await;
+    let _guard = state.try_stack_write()?;
     let cfg = state.current_config().await.ok_or_else(|| {
         CoreError::NotConfigured("Stack is not configured yet (complete setup first)".to_string())
     })?;

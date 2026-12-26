@@ -381,13 +381,9 @@ impl ReqwestBazarrClient {
             })?;
         if !resp.status().is_success() {
             let st = resp.status();
-            let text = resp.text().await.unwrap_or_default();
             return Err(CoreError::Upstream {
                 service: "bazarr".to_string(),
-                message: format!(
-                    "settings POST HTTP {st}: {}",
-                    text.chars().take(200).collect::<String>()
-                ),
+                message: format!("settings POST HTTP {st}"),
             });
         }
 

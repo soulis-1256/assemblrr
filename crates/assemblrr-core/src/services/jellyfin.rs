@@ -97,7 +97,7 @@ impl ReqwestJellyfinClient {
         subtitle_lang: &str,
         gpu_transcoding: &str,
         docker: &dyn DockerRunner,
-    ) -> CoreResult<String> {
+    ) -> CoreResult<(String, Vec<String>)> {
         let pub_info: RawPublicInfo = self.get_json("/System/Info/Public", None).await?;
         if !pub_info.startup_wizard_completed.unwrap_or(false) {
             // CRITICAL (Jellyfin 12.4+): GET /Startup/FirstUser must succeed with a non-empty
@@ -156,10 +156,9 @@ impl ReqwestJellyfinClient {
                 })?;
             if !user_resp.status().is_success() {
                 let st = user_resp.status();
-                let body = user_resp.text().await.unwrap_or_default();
                 return Err(CoreError::Upstream {
                     service: "jellyfin".to_string(),
-                    message: format!("POST /Startup/User HTTP {st}: {body}"),
+                    message: format!("POST /Startup/User HTTP {st}"),
                 });
             }
 
@@ -190,8 +189,7 @@ impl ReqwestJellyfinClient {
 
         let existing: Vec<RawVirtualFolder> = self
             .get_json("/Library/VirtualFolders", Some(&session.access_token))
-            .await
-            .unwrap_or_default();
+            .await?;
 
         for (name, ctype, path) in [
             ("Movies", "movies", "/data/media/movies"),
@@ -231,15 +229,18 @@ impl ReqwestJellyfinClient {
         }
 
         // Configure user subtitle preference (Always + ISO 639-2/T language)
-        let _ = self
+        let mut warnings = Vec::new();
+        if let Err(e) = self
             .configure_subtitle_preference(&session.user_id, &session.access_token, subtitle_lang)
-            .await;
+            .await
+        {
+            warnings.push(format!("Jellyfin subtitle preferences: {e}"));
+        }
 
         // Reuse or create "assemblrr" API key
         let keys: RawAuthKeys = self
             .get_json("/Auth/Keys", Some(&session.access_token))
-            .await
-            .unwrap_or_default();
+            .await?;
         let api_key = if let Some(existing_key) = keys
             .items
             .iter()
@@ -278,11 +279,14 @@ impl ReqwestJellyfinClient {
         };
 
         // Configure GPU hardware transcoding for TV/mobile clients
-        let _ = self
+        if let Err(e) = self
             .configure_gpu_transcoding(&session.access_token, gpu_transcoding, docker)
-            .await;
+            .await
+        {
+            warnings.push(format!("Jellyfin transcoding settings: {e}"));
+        }
 
-        Ok(api_key)
+        Ok((api_key, warnings))
     }
 
     async fn authenticate_or_sync_credentials(
@@ -301,23 +305,35 @@ impl ReqwestJellyfinClient {
         // Fallback 1: sign in with previous credentials and update password/username in place
         if let Some((old_u, old_p)) = prev_creds {
             if !old_u.is_empty() && (old_u != username || old_p != password) {
-                if let Ok(old_session) = self.authenticate_by_name(old_u, old_p).await {
-                    let _ = self
-                        .update_user_password(
+                // A restart can fall between the password change and rename.
+                // In that case the old username already uses the new password.
+                let login = match self.authenticate_by_name(old_u, old_p).await {
+                    Ok(session) => Some((session, old_p != password)),
+                    Err(CoreError::Unauthorized(_)) if old_u != username && old_p != password => {
+                        match self.authenticate_by_name(old_u, password).await {
+                            Ok(session) => Some((session, false)),
+                            Err(CoreError::Unauthorized(_)) => None,
+                            Err(err) => return Err(err),
+                        }
+                    }
+                    Err(CoreError::Unauthorized(_)) => None,
+                    Err(err) => return Err(err),
+                };
+                if let Some((old_session, change_password)) = login {
+                    if change_password {
+                        self.update_user_password(
                             &old_session.user_id,
                             &old_session.access_token,
                             Some(old_p),
                             password,
                         )
-                        .await;
+                        .await?;
+                    }
                     if old_u != username {
-                        let _ = self
-                            .rename_user(&old_session.user_id, &old_session.access_token, username)
-                            .await;
+                        self.rename_user(&old_session.user_id, &old_session.access_token, username)
+                            .await?;
                     }
-                    if let Ok(updated) = self.authenticate_by_name(username, password).await {
-                        return Ok(updated);
-                    }
+                    return self.authenticate_by_name(username, password).await;
                 }
             }
         }
@@ -430,13 +446,18 @@ impl ReqwestJellyfinClient {
         if let Some(obj) = user.as_object_mut() {
             obj.insert("Name".into(), json!(new_name));
         }
-        let _ = self
+        self
             .http
             .post(format!("{}/Users/{user_id}", self.base_url))
             .header("Authorization", &auth)
             .json(&user)
             .send()
-            .await;
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(|err| CoreError::Upstream {
+                service: "jellyfin".into(),
+                message: format!("Account rename failed: {err}"),
+            })?;
         Ok(())
     }
 
@@ -719,10 +740,9 @@ impl JellyfinClient for ReqwestJellyfinClient {
         }
         if !resp.status().is_success() {
             let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
             return Err(CoreError::Upstream {
                 service: "jellyfin".to_string(),
-                message: format!("auth failed HTTP {status}: {}", body.chars().take(200).collect::<String>()),
+                message: format!("auth failed HTTP {status}"),
             });
         }
         let parsed: RawAuthResponse = resp.json().await.map_err(|e| CoreError::Upstream {

@@ -79,7 +79,7 @@ impl ReqwestProwlarrClient {
         if !status.is_success() {
             return Err(CoreError::Upstream {
                 service: "prowlarr".to_string(),
-                message: format!("POST {path} HTTP {status}: {}", text.chars().take(240).collect::<String>()),
+                message: format!("POST {path} HTTP {status}"),
             });
         }
         serde_json::from_str(&text).or(Ok(Value::Null))
@@ -108,7 +108,7 @@ impl ReqwestProwlarrClient {
         if !status.is_success() {
             return Err(CoreError::Upstream {
                 service: "prowlarr".to_string(),
-                message: format!("PUT {path} HTTP {status}: {}", text.chars().take(240).collect::<String>()),
+                message: format!("PUT {path} HTTP {status}"),
             });
         }
         serde_json::from_str(&text).or(Ok(Value::Null))
@@ -179,7 +179,7 @@ impl ReqwestProwlarrClient {
         radarr_key: Option<&str>,
         sonarr_key: Option<&str>,
     ) -> CoreResult<()> {
-        let existing: Vec<Value> = self.get_json("/api/v1/applications").await.unwrap_or_default();
+        let existing: Vec<Value> = self.get_json("/api/v1/applications").await?;
         let schemas: Vec<Value> = self.get_json("/api/v1/applications/schema").await?;
 
         if let Some(rkey) = radarr_key {
@@ -277,7 +277,7 @@ impl ReqwestProwlarrClient {
     }
 
     pub async fn ensure_tag(&self, label: &str) -> CoreResult<u64> {
-        let tags: Vec<Value> = self.get_json("/api/v1/tag").await.unwrap_or_default();
+        let tags: Vec<Value> = self.get_json("/api/v1/tag").await?;
         if let Some(id) = tags
             .iter()
             .find(|t| {
@@ -303,7 +303,7 @@ impl ReqwestProwlarrClient {
     }
 
     pub async fn sync_gluetun_proxy(&self, vpn_enabled: bool) -> CoreResult<()> {
-        let proxies: Vec<Value> = self.get_json("/api/v1/indexerProxy").await.unwrap_or_default();
+        let proxies: Vec<Value> = self.get_json("/api/v1/indexerProxy").await?;
         let existing_id = proxies
             .iter()
             .find(|p| p.get("name").and_then(|v| v.as_str()) == Some(GLUETUN_PROXY_NAME))
@@ -311,7 +311,7 @@ impl ReqwestProwlarrClient {
 
         if !vpn_enabled {
             if let Some(id) = existing_id {
-                let _ = self.delete(&format!("/api/v1/indexerProxy/{id}")).await;
+                self.delete(&format!("/api/v1/indexerProxy/{id}")).await?;
             }
             return Ok(());
         }
@@ -354,7 +354,7 @@ impl ReqwestProwlarrClient {
     }
 
     pub async fn sync_byparr_proxy(&self, byparr_enabled: bool) -> CoreResult<Option<u64>> {
-        let proxies: Vec<Value> = self.get_json("/api/v1/indexerProxy").await.unwrap_or_default();
+        let proxies: Vec<Value> = self.get_json("/api/v1/indexerProxy").await?;
         let existing_id = proxies
             .iter()
             .find(|p| {
@@ -369,7 +369,7 @@ impl ReqwestProwlarrClient {
                     .iter()
                     .any(|p| p.get("id").and_then(|v| v.as_u64()) == Some(id) && p.get("name").and_then(|v| v.as_str()) == Some(BYPARR_PROXY_NAME))
                 {
-                    let _ = self.delete(&format!("/api/v1/indexerProxy/{id}")).await;
+                    self.delete(&format!("/api/v1/indexerProxy/{id}")).await?;
                 }
             }
             return Ok(None);
@@ -512,7 +512,7 @@ impl ReqwestProwlarrClient {
         remove_unselected: bool,
     ) -> CoreResult<UpdateIndexersResponse> {
         let schemas: Vec<Value> = self.get_json("/api/v1/indexer/schema").await?;
-        let existing: Vec<Value> = self.get_json("/api/v1/indexer").await.unwrap_or_default();
+        let existing: Vec<Value> = self.get_json("/api/v1/indexer").await?;
 
         let byparr_tag_id = if byparr_enabled {
             self.ensure_tag(BYPARR_TAG).await.ok()

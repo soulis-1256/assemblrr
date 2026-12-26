@@ -14,7 +14,7 @@ use assemblrr_core::services::{
     ReqwestSonarrClient, ReqwestTmdbClient, SonarrClient, TmdbClient,
 };
 use assemblrr_protocol::StackHealthIssue;
-use tokio::sync::{Mutex, Notify, RwLock};
+use tokio::sync::{Notify, OwnedSemaphorePermit, RwLock, Semaphore};
 
 pub struct RuntimeClients {
     pub tmdb: Arc<dyn TmdbClient>,
@@ -32,7 +32,10 @@ pub struct AppState {
     pub config: RwLock<Option<Config>>,
     pub docker: Arc<dyn DockerRunner>,
     pub events: EventBus,
-    pub setup_lock: Arc<Mutex<()>>,
+    // Only an active apply produces setup.* events. Other stack mutations
+    // also need exclusive access but must never look like an apply to clients.
+    pub setup_lock: Arc<RwLock<()>>,
+    stack_lock: Arc<Semaphore>,
     pub shutdown: Arc<Notify>,
     pub clients: RwLock<RuntimeClients>,
 }
@@ -54,14 +57,29 @@ impl AppState {
             config: RwLock::new(initial_cfg),
             docker,
             events,
-            setup_lock: Arc::new(Mutex::new(())),
+            setup_lock: Arc::new(RwLock::new(())),
+            stack_lock: Arc::new(Semaphore::new(1)),
             shutdown: Arc::new(Notify::new()),
             clients: RwLock::new(runtime),
         }
     }
 
-    pub fn request_shutdown(&self) {
-        self.shutdown.notify_waiters();
+    pub fn request_shutdown(&self) -> assemblrr_core::CoreResult<()> {
+        // Reject shutdown during an apply, then prevent new writes while HTTP drains.
+        let _guard = self.try_stack_write()?;
+        self.stack_lock.close();
+        self.shutdown.notify_one();
+        Ok(())
+    }
+
+    /// Hold from the first config read through the runtime reload to prevent
+    /// concurrent writes from replacing each other's changes.
+    pub fn try_stack_write(&self) -> assemblrr_core::CoreResult<OwnedSemaphorePermit> {
+        self.stack_lock.clone().try_acquire_owned().map_err(|_| {
+            assemblrr_core::CoreError::Conflict(
+                "Another stack operation is in progress. Try again when it finishes.".into(),
+            )
+        })
     }
 
     pub async fn current_config(&self) -> Option<Config> {

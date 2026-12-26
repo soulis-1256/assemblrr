@@ -50,7 +50,16 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
     let mut rx = state.events.subscribe();
 
     let send_task = tokio::spawn(async move {
-        while let Ok(event) = rx.recv().await {
+        loop {
+            let event = match rx.recv().await {
+                Ok(event) => event,
+                // A slow client may have missed setup.done or setup.error.
+                // Close so it reconnects and reads the durable status.
+                Err(_) => {
+                    let _ = sender.close().await;
+                    break;
+                }
+            };
             let Ok(text) = serde_json::to_string(&event) else {
                 continue;
             };

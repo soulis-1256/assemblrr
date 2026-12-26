@@ -136,6 +136,8 @@ pub struct ApplySetupRequest {
     pub answers: SetupAnswers,
     #[serde(default)]
     pub start_stack: Option<bool>,
+    #[serde(default)]
+    pub replace_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -143,4 +145,24 @@ pub struct ApplySetupResponse {
     pub accepted: bool,
     pub already_running: bool,
     pub message: String,
+}
+
+/// Safe to display before Jellyfin sign-in. Never include answers or service errors.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SetupRecovery {
+    pub id: String,
+    pub completed: Vec<String>,
+    pub remaining: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SetupStatus {
+    pub running: bool,
+    pub installed: bool,
+    pub pending: Option<SetupRecovery>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ResumeSetupRequest {
+    pub id: String,
 }

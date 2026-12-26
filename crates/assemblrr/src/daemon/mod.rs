@@ -40,6 +40,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/setup/schema", get(routes::setup::get_schema))
         .route("/v1/setup/verify/{step}", post(routes::setup::verify_step))
         .route("/v1/setup/apply", post(routes::setup::apply_setup))
+        .route("/v1/setup/status", get(routes::setup::status))
+        .route("/v1/setup/resume", post(routes::setup::resume))
         .route("/v1/stack/status", get(routes::stack::status))
         .route("/v1/stack/start", post(routes::stack::start))
         .route("/v1/stack/stop", post(routes::stack::stop))
@@ -114,6 +116,21 @@ pub async fn run_daemon(port: u16, config_path: PathBuf, state_dir: PathBuf) -> 
     fs::create_dir_all(&state_dir).map_err(|e| format!("create state dir failed: {e}"))?;
     set_dir_mode_0700(&state_dir);
 
+    // A second port still shares daemon.token unless it has its own state
+    // directory. Lock a stable file because token writes use atomic replacement.
+    let state_lock = fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(state_dir.join("daemon.lock"))
+        .map_err(|e| format!("cannot open daemon lock in {}: {e}", state_dir.display()))?;
+    state_lock.try_lock().map_err(|e| {
+        format!(
+            "cannot lock {} ({e}). Use a separate --state-dir for each daemon.",
+            state_dir.display()
+        )
+    })?;
+
     let token = generate_daemon_token();
     let token_path = state_dir.join("daemon.token");
     write_private_file(&token_path, &token).map_err(|e| format!("write daemon.token failed: {e}"))?;
@@ -155,6 +172,8 @@ pub async fn run_daemon(port: u16, config_path: PathBuf, state_dir: PathBuf) -> 
 async fn describe_addr_in_use(port: u16, addr: SocketAddr, err: &std::io::Error) -> String {
     let url = format!("http://127.0.0.1:{port}/v1/health?quick=true");
     if let Ok(client) = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(1))
         .build()
     {
@@ -281,7 +300,9 @@ mod tests {
             true
         }
         async fn compose_up(&self, _: &Path, _: &[PathBuf], _: &[String]) -> CoreResult<()> {
-            Ok(())
+            Err(assemblrr_core::CoreError::Docker(
+                "simulated failure".into(),
+            ))
         }
         async fn compose_stop(&self, _: &Path, _: &[PathBuf]) -> CoreResult<()> {
             Ok(())
@@ -319,6 +340,185 @@ mod tests {
             EventBus::new(32),
         ));
         build_router(state)
+    }
+
+    #[tokio::test]
+    async fn settings_apply_serializes_catalog_writes_and_completes_after_reload() {
+        use assemblrr_core::setup::apply::config_from_answers;
+        use assemblrr_protocol::{ApplySetupResponse, SetupAnswers};
+        use serde_json::json;
+
+        let dir = tempdir().unwrap();
+        let mut cfg = config_from_answers(&SetupAnswers::default(), None).unwrap();
+        cfg.paths.install_dir = dir.path().join("stack");
+        cfg.paths.media_dir = dir.path().join("media");
+        cfg.account.puid = 12345;
+        cfg.account.pgid = 23456;
+        cfg.vpn.enabled = true;
+        cfg.vpn.vpn_type = "openvpn".into();
+        fs::create_dir_all(cfg.secrets_dir()).unwrap();
+        for name in ["auth_password", "openvpn_user", "openvpn_password"] {
+            fs::write(cfg.secrets_dir().join(format!("{name}.txt")), "saved").unwrap();
+        }
+        let state = Arc::new(AppState::new(
+            47821,
+            "test-token".into(),
+            dir.path().join("config.toml"),
+            Some(cfg.clone()),
+            Arc::new(FakeDocker),
+            EventBus::default(),
+        ));
+        let app = build_router(state.clone());
+        let schema = assemblrr_core::setup::build_setup_schema(
+            assemblrr_core::setup::run_preflight(&FakeDocker).await,
+            Some(&cfg),
+            false,
+        );
+        let mut answers = SetupAnswers::default();
+        for field in schema.steps.into_iter().flat_map(|step| step.fields) {
+            if field.secret {
+                assert!(field.default_value.is_none());
+            }
+            if let Some(value) = field.default_value {
+                answers.values.insert(field.id, value);
+            }
+        }
+        answers.values.insert("quality_tier".into(), json!("1080p"));
+        let apply = || {
+            app.clone().oneshot(
+                Request::post("/v1/setup/apply")
+                    .header(header::AUTHORIZATION, "Bearer test-token")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({"answers": answers, "start_stack": false}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+        };
+
+        // A non-setup operation will never send setup.done.
+        let busy = state.try_stack_write().unwrap();
+        assert_eq!(apply().await.unwrap().status(), StatusCode::CONFLICT);
+        drop(busy);
+
+        // Hold the runtime reload open so the assertions do not depend on timing.
+        let clients = state.clients.read().await;
+        let mut events = state.events.subscribe();
+        assert_eq!(apply().await.unwrap().status(), StatusCode::OK);
+        let duplicate = apply().await.unwrap();
+        let bytes = axum::body::to_bytes(duplicate.into_body(), 4096)
+            .await
+            .unwrap();
+        assert!(
+            serde_json::from_slice::<ApplySetupResponse>(&bytes)
+                .unwrap()
+                .already_running
+        );
+        for route in ["/v1/stack/indexers", "/v1/stack/subtitle-providers"] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::put(route)
+                        .header(header::AUTHORIZATION, "Bearer test-token")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(r#"{"selected":[]}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::CONFLICT);
+        }
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let WsEvent::SetupPhase { phase, .. } = events.recv().await.unwrap() {
+                if phase == "complete" {
+                    break;
+                }
+            }
+            assert!(matches!(
+                events.try_recv(),
+                Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+            ));
+            drop(clients);
+            assert!(matches!(
+                events.recv().await.unwrap(),
+                WsEvent::SetupDone { .. }
+            ));
+        })
+        .await
+        .unwrap();
+        cfg.media.quality_tier = "1080p".into();
+        assert_eq!(state.current_config().await.as_ref(), Some(&cfg));
+        assert_eq!(Config::load(&state.config_path).unwrap(), Some(cfg));
+    }
+
+    #[tokio::test]
+    async fn compose_failure_keeps_the_last_applied_settings_for_retry() {
+        use assemblrr_core::setup::{
+            apply::config_from_answers, apply_setup, build_setup_schema, run_preflight,
+        };
+        use assemblrr_protocol::SetupAnswers;
+        use serde_json::json;
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut cfg = config_from_answers(&SetupAnswers::default(), None).unwrap();
+        cfg.paths.install_dir = dir.path().join("stack");
+        cfg.paths.media_dir = dir.path().join("media");
+        cfg.vpn.enabled = true;
+        cfg.vpn.vpn_type = "openvpn".into();
+        cfg.save(&path).unwrap();
+        fs::create_dir_all(cfg.secrets_dir()).unwrap();
+        let env_path = cfg.paths.install_dir.join(".env");
+        fs::write(&env_path, "original env").unwrap();
+        let secrets = ["auth_password", "openvpn_user", "openvpn_password"];
+        for name in secrets {
+            fs::write(cfg.secrets_dir().join(format!("{name}.txt")), "saved").unwrap();
+        }
+        let schema = build_setup_schema(run_preflight(&FakeDocker).await, Some(&cfg), false);
+        let mut answers = SetupAnswers::default();
+        for field in schema.steps.iter().flat_map(|s| &s.fields) {
+            if let Some(value) = &field.default_value {
+                answers.values.insert(field.id.clone(), value.clone());
+            }
+        }
+        for name in secrets {
+            answers.values.insert(name.into(), json!("updated"));
+        }
+        answers
+            .values
+            .insert("timezone".into(), json!("Europe/Paris"));
+        let err = apply_setup(
+            &path,
+            &schema,
+            &answers,
+            Some(&cfg),
+            true,
+            &FakeDocker,
+            &EventBus::default(),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("simulated failure"), "{err}");
+        assert_eq!(Config::load(&path).unwrap().as_ref(), Some(&cfg));
+        assert_eq!(fs::read_to_string(env_path).unwrap(), "original env");
+        assert!(!cfg.secrets_dir().join("wireguard_private_key.txt").exists());
+        use assemblrr_core::setup::{run_setup, PendingApply};
+        let job = PendingApply::load(&path).unwrap().unwrap();
+        let status = job.status();
+        assert!(job.prepared_target().is_none());
+        assert!(status.remaining.starts_with(&["gluetun".into(), "compose".into()]));
+        assert!(!serde_json::to_string(&status).unwrap().contains("updated"));
+        // Simulate retry from disk without the original answers or a live Docker daemon.
+        let err = run_setup(&path, job, true, &FakeDocker, &EventBus::default()).await.unwrap_err();
+        assert!(err.to_string().contains("simulated failure"), "{err}");
+        assert_eq!(PendingApply::load(&path).unwrap().unwrap().status(), status);
+        for name in secrets {
+            assert_eq!(
+                fs::read_to_string(cfg.secrets_dir().join(format!("{name}.txt"))).unwrap(),
+                "saved"
+            );
+        }
     }
 
     #[tokio::test]
@@ -507,7 +707,7 @@ mod tests {
             EventBus::new(16),
         ));
         let shutdown_rx = state.shutdown.clone();
-        let app = build_router(state);
+        let app = build_router(state.clone());
 
         // ?quick=true must not invoke docker info
         let quick = app
@@ -555,6 +755,20 @@ mod tests {
             .unwrap();
         assert_eq!(stop_unauth.status(), StatusCode::UNAUTHORIZED);
 
+        let guard = state.try_stack_write().unwrap();
+        let busy = app
+            .clone()
+            .oneshot(
+                Request::post("/v1/daemon/shutdown")
+                    .header(header::AUTHORIZATION, "Bearer secret-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(busy.status(), StatusCode::CONFLICT);
+        drop(guard);
+
         let notified = shutdown_rx.notified();
         tokio::pin!(notified);
         let stop_ok = app
@@ -567,6 +781,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(stop_ok.status(), StatusCode::OK);
+        assert!(state.try_stack_write().is_err());
         tokio::time::timeout(Duration::from_secs(1), notified)
             .await
             .expect("shutdown notify should fire");

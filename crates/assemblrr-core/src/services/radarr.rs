@@ -79,7 +79,7 @@ impl ReqwestRadarrClient {
         if !st.is_success() {
             return Err(CoreError::Upstream {
                 service: "radarr".to_string(),
-                message: format!("PUT {path} HTTP {st}: {}", text.chars().take(200).collect::<String>()),
+                message: format!("PUT {path} HTTP {st}"),
             });
         }
         serde_json::from_str(&text).or(Ok(Value::Null))
@@ -102,7 +102,7 @@ impl ReqwestRadarrClient {
         if !st.is_success() {
             return Err(CoreError::Upstream {
                 service: "radarr".to_string(),
-                message: format!("POST {path} HTTP {st}: {}", text.chars().take(200).collect::<String>()),
+                message: format!("POST {path} HTTP {st}"),
             });
         }
         serde_json::from_str(&text).or(Ok(Value::Null))
@@ -136,7 +136,7 @@ impl ReqwestRadarrClient {
         username: &str,
         password: &str,
     ) -> CoreResult<()> {
-        let existing: Vec<Value> = self.get_json("/api/v3/downloadclient").await.unwrap_or_default();
+        let existing: Vec<Value> = self.get_json("/api/v3/downloadclient").await?;
         let existing_id = existing
             .iter()
             .find(|c| {
@@ -260,7 +260,8 @@ impl ReqwestRadarrClient {
         }
 
         // Forms auth
-        if let Ok(mut host_cfg) = self.get_json::<Value>("/api/v3/config/host").await {
+        {
+            let mut host_cfg = self.get_json::<Value>("/api/v3/config/host").await?;
             if let Some(obj) = host_cfg.as_object_mut() {
                 obj.insert("authenticationMethod".into(), json!("forms"));
                 obj.insert("authenticationRequired".into(), json!("enabled"));
@@ -268,7 +269,7 @@ impl ReqwestRadarrClient {
                 obj.insert("password".into(), json!(password));
                 obj.insert("passwordConfirmation".into(), json!(password));
             }
-            let _ = self.put_json("/api/v3/config/host", &host_cfg).await;
+            self.put_json("/api/v3/config/host", &host_cfg).await?;
         }
 
         Ok(())
@@ -298,35 +299,32 @@ impl ReqwestRadarrClient {
             .iter()
             .find(|p| p.name.eq_ignore_ascii_case(preferred))
             .or_else(|| profiles.iter().find(|p| p.name.eq_ignore_ascii_case(fallback)));
-        let Some(target) = matched else {
-            return Ok(());
-        };
+        let target = matched.ok_or_else(|| CoreError::Upstream {
+            service: "radarr".into(),
+            message: format!("Missing quality profile {preferred} or {fallback}"),
+        })?;
         if target.id == 1 {
             return Ok(());
         }
-        let Ok(src) = self
+        let src = self
             .get_json::<Value>(&format!("/api/v3/qualityprofile/{}", target.id))
-            .await
-        else {
-            return Ok(());
-        };
+            .await?;
         let mut tmp = src.clone();
         if let Some(obj) = tmp.as_object_mut() {
             obj.insert("name".into(), json!(format!("{}.__assemblrr_tmp", target.name)));
         }
-        if self
-            .put_json(&format!("/api/v3/qualityprofile/{}", target.id), &tmp)
-            .await
-            .is_err()
-        {
-            return Ok(());
-        }
+        self.put_json(&format!("/api/v3/qualityprofile/{}", target.id), &tmp)
+            .await?;
         let mut dest = src.clone();
         if let Some(obj) = dest.as_object_mut() {
             obj.insert("id".into(), json!(1));
             obj.insert("name".into(), json!(target.name));
         }
-        if self.put_json("/api/v3/qualityprofile/1", &dest).await.is_ok() {
+        if let Err(err) = self.put_json("/api/v3/qualityprofile/1", &dest).await {
+            let _ = self.put_json(&format!("/api/v3/qualityprofile/{}", target.id), &src).await;
+            return Err(err);
+        }
+        {
             let _ = self
                 .http
                 .delete(format!(
@@ -335,10 +333,6 @@ impl ReqwestRadarrClient {
                 ))
                 .header("X-Api-Key", self.key()?)
                 .send()
-                .await;
-        } else {
-            let _ = self
-                .put_json(&format!("/api/v3/qualityprofile/{}", target.id), &src)
                 .await;
         }
         Ok(())

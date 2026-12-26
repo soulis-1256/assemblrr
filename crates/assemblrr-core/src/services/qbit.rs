@@ -260,7 +260,12 @@ impl ReqwestQbitClient {
         if need_cred_update && !password.is_empty() {
             let api_ok = self.try_set_webui_credentials_api(username, password).await;
             if api_ok {
-                let _ = self.try_login(username, password).await;
+                if !self.try_login(username, password).await {
+                    return Err(CoreError::Upstream {
+                        service: "qbittorrent".into(),
+                        message: "Could not verify the new WebUI login".into(),
+                    });
+                }
             } else {
                 // Stop container so qBittorrent flushes preferences cleanly and does not overwrite our PBKDF2 hash
                 docker.stop_container("qbittorrent").await?;

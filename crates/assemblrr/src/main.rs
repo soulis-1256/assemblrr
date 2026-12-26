@@ -15,15 +15,15 @@ use tracing_subscriber::EnvFilter;
 )]
 struct Cli {
     /// Port for the local loopback daemon API (127.0.0.1:<port>)
-    #[arg(long, env = "ASSEMBLRR_PORT", default_value_t = DEFAULT_DAEMON_PORT)]
+    #[arg(long, global = true, env = "ASSEMBLRR_PORT", default_value_t = DEFAULT_DAEMON_PORT, value_parser = clap::value_parser!(u16).range(1..))]
     port: u16,
 
     /// Path to v2 config.toml
-    #[arg(long, env = "ASSEMBLRR_CONFIG")]
+    #[arg(long, global = true, env = "ASSEMBLRR_CONFIG")]
     config: Option<PathBuf>,
 
     /// Path to state directory holding daemon.token (0600)
-    #[arg(long, env = "ASSEMBLRR_STATE_DIR")]
+    #[arg(long, global = true, env = "ASSEMBLRR_STATE_DIR")]
     state_dir: Option<PathBuf>,
 
     #[command(subcommand)]
@@ -40,6 +40,7 @@ enum Commands {
     /// Show Docker Compose stack container health status
     Status,
     /// Start the Docker Compose stack via the daemon
+    #[command(visible_alias = "up")]
     Start,
     /// Stop the Docker Compose stack via the daemon (leaves daemon running)
     #[command(visible_alias = "down")]
@@ -52,7 +53,11 @@ enum Commands {
 enum DaemonCommand {
     /// Run the daemon in the foreground (default when no subcommand is given)
     Run,
-    /// Gracefully stop the running daemon
+    /// Start the daemon in the background without installing a service
+    #[command(visible_alias = "up")]
+    Start,
+    /// Gracefully stop the daemon without stopping the Docker stack
+    #[command(visible_alias = "down")]
     Stop,
     /// Check daemon reachability and token authentication without waking Docker
     Status,
@@ -77,6 +82,7 @@ async fn main() {
     let result = match cli.command {
         Commands::Daemon { action } => match action.unwrap_or(DaemonCommand::Run) {
             DaemonCommand::Run => daemon::run_daemon(cli.port, config_path, state_dir).await,
+            DaemonCommand::Start => cli::cmd_daemon_start(cli.port, &config_path, &state_dir).await,
             DaemonCommand::Stop => cli::cmd_daemon_stop(cli.port, &state_dir).await,
             DaemonCommand::Status => cli::cmd_daemon_status(cli.port, &state_dir).await,
             DaemonCommand::Install => cli::cmd_daemon_install().await,
