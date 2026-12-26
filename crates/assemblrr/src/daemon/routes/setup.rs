@@ -69,7 +69,8 @@ pub async fn verify_step(
 ) -> Result<Json<VerifyStepResponse>, DaemonApiError> {
     let preflight = run_preflight(state.docker.as_ref()).await;
     let existing = editing_config(&state).await?;
-    let schema = build_setup_schema(preflight, existing.as_ref(), false);
+    let cli_mode = req.answers.values.contains_key("seerr_enabled");
+    let schema = build_setup_schema(preflight, existing.as_ref(), cli_mode);
     Ok(Json(
         core_verify_step(&step, &schema, &req.answers, state.docker.as_ref()).await,
     ))
@@ -126,7 +127,8 @@ async fn start(
         Request::Apply(req) => {
             let preflight = run_preflight(state.docker.as_ref()).await;
             let existing = editing_config(&state).await?;
-            let schema = build_setup_schema(preflight, existing.as_ref(), false);
+            let cli_mode = req.answers.values.contains_key("seerr_enabled");
+            let schema = build_setup_schema(preflight, existing.as_ref(), cli_mode);
             let start_stack = req.start_stack.unwrap_or(true);
             let guard = state.setup_lock.clone().write_owned().await;
             let job = begin_setup(

@@ -1,8 +1,8 @@
 # assemblrr v2
 
-Single-binary Rust local infrastructure daemon and CLI for personal media stacks (Docker Compose orchestration, service wiring, unified TMDB + Jellyfin + `*arr` catalog, and playback handoff).
+Single-binary Rust local infrastructure daemon, CLI, and interactive `ratatui` terminal console for personal media stacks (Docker Compose orchestration, service wiring including optional Seerr and SABnzbd, unified TMDB + Jellyfin + `*arr` catalog, and playback handoff).
 
-Designed as the companion user-level daemon for [`naelu`](https://github.com/soulis-1256/naelu) (and standalone CLI/TUI workflows in Milestone 4).
+Designed both as the companion user-level daemon for [`naelu`](https://github.com/soulis-1256/naelu) and as a standalone SSH-friendly terminal console for self-hosted servers.
 
 > **Note:** Bash v1 remains untouched on `main` and `dev` until v2 is fully verified and promoted.
 
@@ -10,25 +10,29 @@ Designed as the companion user-level daemon for [`naelu`](https://github.com/sou
 
 - `crates/assemblrr-protocol` — Pure `serde` HTTP & WebSocket DTOs
 - `crates/assemblrr-core` — Core engine (config, preflight, canonical setup schema, embedded Compose overlays, Docker runner, typed service clients, unified catalog, requests, playback relay)
-- `crates/assemblrr` — Single binary (`assemblrr daemon`, `assemblrr status`, `assemblrr start|stop|restart`)
+- `crates/assemblrr` — Single binary (`assemblrr` TUI console, `assemblrr setup`, `assemblrr daemon`, `assemblrr status|start|stop|restart|logs`)
 
 ## Quick Start
 
 ```bash
 cargo test
 cargo clippy --all-targets -- -D warnings
-cargo run -p assemblrr -- daemon
+cargo run -p assemblrr             # Launch interactive ratatui TUI (auto-starts daemon)
+cargo run -p assemblrr -- daemon   # Run daemon in the foreground
 ```
 
-## Daemon and stack commands
+## TUI, daemon, and stack commands
 
 | Command | Effect |
 | --- | --- |
+| `assemblrr` or `assemblrr tui` | Launch the interactive `ratatui` console (auto-starts the local daemon if needed; opens Setup Wizard if not yet installed, or the 5-tab Stack/Settings/Sources/Activity/System dashboard). |
+| `assemblrr setup` | Launch the schema-driven Setup Wizard in CLI/server mode (`seerr_enabled` defaults to `true`). |
 | `assemblrr daemon up` or `daemon start` | Start the daemon in the background and wait for an authenticated response. |
 | `assemblrr daemon status` | Check the daemon and token without querying Docker. |
 | `assemblrr daemon down` or `daemon stop` | Request a graceful daemon shutdown. Containers keep running. |
 | `assemblrr up` or `start` | Start the configured Docker stack through the daemon. |
 | `assemblrr status` | Show container health. |
+| `assemblrr logs <service> [--tail N]` | Print recent Docker container logs for a service. |
 | `assemblrr down` or `stop` | Stop the stack. The daemon keeps running. |
 
 Use `assemblrr daemon` or `assemblrr daemon run` for foreground logs.

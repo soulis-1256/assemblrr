@@ -210,6 +210,107 @@ impl ReqwestRadarrClient {
         Ok(())
     }
 
+    pub async fn wire_sabnzbd_client(&self, sab_api_key: &str) -> CoreResult<()> {
+        let existing: Vec<Value> = self.get_json("/api/v3/downloadclient").await?;
+        let existing_id = existing
+            .iter()
+            .find(|c| {
+                c.get("implementation").and_then(|v| v.as_str()) == Some("Sabnzbd")
+                    || c.get("implementationName").and_then(|v| v.as_str()) == Some("SABnzbd")
+            })
+            .and_then(|c| c.get("id").and_then(|v| v.as_u64()));
+
+        let schemas: Vec<Value> = self
+            .get_json("/api/v3/downloadclient/schema")
+            .await
+            .unwrap_or_default();
+        let mut payload = schemas
+            .into_iter()
+            .find(|s| s.get("implementation").and_then(|v| v.as_str()) == Some("Sabnzbd"))
+            .unwrap_or_else(|| {
+                json!({
+                    "name": "SABnzbd",
+                    "implementation": "Sabnzbd",
+                    "implementationName": "SABnzbd",
+                    "configContract": "SabnzbdSettings",
+                    "fields": [
+                        {"name": "host", "value": "sabnzbd"},
+                        {"name": "port", "value": 8080},
+                        {"name": "useSsl", "value": false},
+                        {"name": "urlBase", "value": ""},
+                        {"name": "apiKey", "value": sab_api_key},
+                        {"name": "movieCategory", "value": "movies"},
+                    ]
+                })
+            });
+
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("enable".into(), json!(true));
+            obj.insert("removeCompletedDownloads".into(), json!(true));
+            obj.insert("removeFailedDownloads".into(), json!(true));
+            obj.insert("name".into(), json!("SABnzbd"));
+            obj.insert("priority".into(), json!(1));
+            obj.insert("tags".into(), json!([]));
+            if let Some(fields) = obj.get_mut("fields").and_then(|v| v.as_array_mut()) {
+                for f in fields.iter_mut() {
+                    match f.get("name").and_then(|v| v.as_str()).unwrap_or("") {
+                        "host" => f["value"] = json!("sabnzbd"),
+                        "port" => f["value"] = json!(8080),
+                        "useSsl" => f["value"] = json!(false),
+                        "urlBase" => f["value"] = json!(""),
+                        "apiKey" => f["value"] = json!(sab_api_key),
+                        "movieCategory" => f["value"] = json!("movies"),
+                        _ => {}
+                    }
+                }
+            }
+            if let Some(id) = existing_id {
+                obj.insert("id".into(), json!(id));
+            }
+        }
+
+        if let Some(id) = existing_id {
+            if self
+                .put_json(&format!("/api/v3/downloadclient/{id}"), &payload)
+                .await
+                .is_err()
+            {
+                self.put_json(
+                    &format!("/api/v3/downloadclient/{id}?forceSave=true"),
+                    &payload,
+                )
+                .await?;
+            }
+        } else if self
+            .post_json("/api/v3/downloadclient", &payload)
+            .await
+            .is_err()
+        {
+            self.post_json("/api/v3/downloadclient?forceSave=true", &payload)
+                .await?;
+        }
+        Ok(())
+    }
+
+    pub async fn remove_sabnzbd_client(&self) -> CoreResult<()> {
+        let existing: Vec<Value> = self.get_json("/api/v3/downloadclient").await?;
+        for client in existing {
+            let is_sab = client.get("implementation").and_then(|v| v.as_str()) == Some("Sabnzbd")
+                || client.get("implementationName").and_then(|v| v.as_str()) == Some("SABnzbd");
+            if is_sab {
+                if let Some(id) = client.get("id").and_then(|v| v.as_u64()) {
+                    let _ = self
+                        .http
+                        .delete(format!("{}/api/v3/downloadclient/{id}", self.base_url))
+                        .header("X-Api-Key", self.key()?)
+                        .send()
+                        .await;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub async fn wire_full_service(
         &self,
         qbit_host: &str,

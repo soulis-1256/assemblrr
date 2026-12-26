@@ -39,6 +39,8 @@ pub fn build_setup_schema_for_os(
     let has_saved_wg_key = has_secret("wireguard_private_key.txt");
     let has_saved_ovpn_user = has_secret("openvpn_user.txt");
     let has_saved_ovpn_pass = has_secret("openvpn_password.txt");
+    let has_saved_usenet_user = has_secret("usenet_user.txt");
+    let has_saved_usenet_pass = has_secret("usenet_password.txt");
 
     let default_user = existing
         .map(|c| c.account.username.clone())
@@ -85,9 +87,22 @@ pub fn build_setup_schema_for_os(
         .unwrap_or_default();
     let default_byparr = existing.map(|c| c.features.byparr_enabled).unwrap_or(true);
     let default_usenet = existing.map(|c| c.features.usenet_enabled).unwrap_or(false);
+    let default_usenet_host = existing
+        .map(|c| c.usenet.host.clone())
+        .unwrap_or_default();
+    let default_usenet_port = existing
+        .map(|c| c.usenet.port.to_string())
+        .unwrap_or_else(|| "563".to_string());
+    let default_usenet_ssl = existing.map(|c| c.usenet.ssl).unwrap_or(true);
+    let default_usenet_conn = existing
+        .map(|c| c.usenet.connections.to_string())
+        .unwrap_or_else(|| "8".to_string());
     let default_seerr = existing
         .map(|c| c.features.seerr_enabled)
         .unwrap_or(cli_mode);
+
+    let mut usenet_on = BTreeMap::new();
+    usenet_on.insert("usenet_enabled".to_string(), json!(true));
 
     let mut vpn_on = BTreeMap::new();
     vpn_on.insert("vpn_enabled".to_string(), json!(true));
@@ -102,15 +117,22 @@ pub fn build_setup_schema_for_os(
         SetupStep {
             id: "account".to_string(),
             title: "Cinema Account".to_string(),
-            description: "Use one login for naelu and your local services."
-                .to_string(),
+            description: if cli_mode {
+                "Use one login for Jellyfin, Seerr, and your local services.".to_string()
+            } else {
+                "Use one login for naelu and your local services.".to_string()
+            },
             presentation: None,
             verify_endpoint: Some("/v1/setup/verify/account".to_string()),
             fields: vec![
                 SetupField {
                     id: "auth_username".to_string(),
                     label: "Username".to_string(),
-                    description: Some("Used across naelu and every service WebUI.".to_string()),
+                    description: Some(if cli_mode {
+                        "Used across Jellyfin, Seerr, and every service WebUI.".to_string()
+                    } else {
+                        "Used across naelu and every service WebUI.".to_string()
+                    }),
                     field_type: FieldType::Text,
                     required: true,
                     secret: false,
@@ -479,47 +501,130 @@ pub fn build_setup_schema_for_os(
                 .to_string(),
             presentation: None,
             verify_endpoint: None,
-            fields: vec![
-                SetupField {
-                    id: "byparr_enabled".to_string(),
-                    label: "Enable Byparr (Cloudflare Solver)".to_string(),
-                    description: Some("Optional solver proxy helping Prowlarr reach Cloudflare-protected endpoints.".to_string()),
-                    field_type: FieldType::Toggle,
-                    required: false,
-                    secret: false,
-                    visibility: FieldVisibility::Express,
-                    default_value: Some(json!(default_byparr)),
-                    options: vec![],
-                    when: BTreeMap::new(),
-                    placeholder: None,
-                },
-                SetupField {
-                    id: "usenet_enabled".to_string(),
-                    label: "Enable SABnzbd (Usenet)".to_string(),
-                    description: Some("Optional Usenet downloader overlay (:8085).".to_string()),
-                    field_type: FieldType::Toggle,
-                    required: false,
-                    secret: false,
-                    visibility: FieldVisibility::Advanced,
-                    default_value: Some(json!(default_usenet)),
-                    options: vec![],
-                    when: BTreeMap::new(),
-                    placeholder: None,
-                },
-                SetupField {
-                    id: "seerr_enabled".to_string(),
-                    label: "Enable Optional Seerr Web UI".to_string(),
-                    description: Some("Off by default for naelu (:5055).".to_string()),
-                    field_type: FieldType::Toggle,
-                    required: false,
-                    secret: false,
-                    visibility: FieldVisibility::Advanced,
-                    default_value: Some(json!(default_seerr)),
-                    options: vec![],
-                    when: BTreeMap::new(),
-                    placeholder: None,
-                },
-            ],
+            fields: {
+                let mut fields = vec![
+                    SetupField {
+                        id: "byparr_enabled".to_string(),
+                        label: "Enable Byparr (Cloudflare Solver)".to_string(),
+                        description: Some("Optional solver proxy helping Prowlarr reach Cloudflare-protected endpoints.".to_string()),
+                        field_type: FieldType::Toggle,
+                        required: false,
+                        secret: false,
+                        visibility: FieldVisibility::Express,
+                        default_value: Some(json!(default_byparr)),
+                        options: vec![],
+                        when: BTreeMap::new(),
+                        placeholder: None,
+                    },
+                    SetupField {
+                        id: "usenet_enabled".to_string(),
+                        label: "Enable SABnzbd (Usenet)".to_string(),
+                        description: Some("Optional Usenet downloader overlay (:8085), wired automatically into Radarr & Sonarr.".to_string()),
+                        field_type: FieldType::Toggle,
+                        required: false,
+                        secret: false,
+                        visibility: FieldVisibility::Advanced,
+                        default_value: Some(json!(default_usenet)),
+                        options: vec![],
+                        when: BTreeMap::new(),
+                        placeholder: None,
+                    },
+                    SetupField {
+                        id: "usenet_host".to_string(),
+                        label: "Usenet NNTP Server Host (Optional)".to_string(),
+                        description: Some("Leave blank to configure your Usenet provider later in SABnzbd (:8085).".to_string()),
+                        field_type: FieldType::Text,
+                        required: false,
+                        secret: false,
+                        visibility: FieldVisibility::Advanced,
+                        default_value: Some(json!(default_usenet_host)),
+                        options: vec![],
+                        when: usenet_on.clone(),
+                        placeholder: Some("news.example.com".to_string()),
+                    },
+                    SetupField {
+                        id: "usenet_port".to_string(),
+                        label: "Usenet NNTP Port".to_string(),
+                        description: None,
+                        field_type: FieldType::Text,
+                        required: false,
+                        secret: false,
+                        visibility: FieldVisibility::Advanced,
+                        default_value: Some(json!(default_usenet_port)),
+                        options: vec![],
+                        when: usenet_on.clone(),
+                        placeholder: Some("563".to_string()),
+                    },
+                    SetupField {
+                        id: "usenet_ssl".to_string(),
+                        label: "Usenet NNTP SSL/TLS".to_string(),
+                        description: None,
+                        field_type: FieldType::Toggle,
+                        required: false,
+                        secret: false,
+                        visibility: FieldVisibility::Advanced,
+                        default_value: Some(json!(default_usenet_ssl)),
+                        options: vec![],
+                        when: usenet_on.clone(),
+                        placeholder: None,
+                    },
+                    SetupField {
+                        id: "usenet_user".to_string(),
+                        label: "Usenet Username".to_string(),
+                        description: has_saved_usenet_user.then(|| "Leave blank to keep your saved username.".to_string()),
+                        field_type: FieldType::Text,
+                        required: false,
+                        secret: true,
+                        visibility: FieldVisibility::Advanced,
+                        default_value: None,
+                        options: vec![],
+                        when: usenet_on.clone(),
+                        placeholder: None,
+                    },
+                    SetupField {
+                        id: "usenet_password".to_string(),
+                        label: "Usenet Password".to_string(),
+                        description: has_saved_usenet_pass.then(|| "Leave blank to keep your saved password.".to_string()),
+                        field_type: FieldType::Password,
+                        required: false,
+                        secret: true,
+                        visibility: FieldVisibility::Advanced,
+                        default_value: None,
+                        options: vec![],
+                        when: usenet_on.clone(),
+                        placeholder: Some("••••••••".to_string()),
+                    },
+                    SetupField {
+                        id: "usenet_connections".to_string(),
+                        label: "Usenet Connections".to_string(),
+                        description: None,
+                        field_type: FieldType::Text,
+                        required: false,
+                        secret: false,
+                        visibility: FieldVisibility::Advanced,
+                        default_value: Some(json!(default_usenet_conn)),
+                        options: vec![],
+                        when: usenet_on,
+                        placeholder: Some("8".to_string()),
+                    },
+                ];
+                if cli_mode {
+                    fields.push(SetupField {
+                        id: "seerr_enabled".to_string(),
+                        label: "Enable Seerr Request Portal".to_string(),
+                        description: Some("Browser UI for discovering and requesting movies/TV (:5055).".to_string()),
+                        field_type: FieldType::Toggle,
+                        required: false,
+                        secret: false,
+                        visibility: FieldVisibility::Express,
+                        default_value: Some(json!(default_seerr)),
+                        options: vec![],
+                        when: BTreeMap::new(),
+                        placeholder: None,
+                    });
+                }
+                fields
+            },
         },
     ];
 

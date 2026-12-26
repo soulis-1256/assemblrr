@@ -10,15 +10,17 @@ use crate::compose::{
 };
 use crate::config::{
     read_trimmed_file, set_dir_mode_0700, write_private_file, AccountConfig, Config,
-    FeaturesConfig, MediaConfig, PathsConfig, VpnConfig,
+    FeaturesConfig, MediaConfig, PathsConfig, UsenetConfig, VpnConfig,
 };
 use crate::docker::DockerRunner;
 use crate::error::{CoreError, CoreResult};
 use crate::events::EventBus;
 use crate::services::{
-    quality_profile_target, read_bazarr_api_key, sync_recyclarr, write_qbit_preconf, RadarrClient,
-    ReqwestBazarrClient, ReqwestJellyfinClient, ReqwestProwlarrClient, ReqwestQbitClient,
-    ReqwestRadarrClient, ReqwestSonarrClient, SonarrClient,
+    quality_profile_target, read_bazarr_api_key, read_sabnzbd_api_key, resolve_seerr_profile,
+    sync_recyclarr, write_qbit_preconf, write_sabnzbd_preconf, RadarrClient, ReqwestBazarrClient,
+    ReqwestJellyfinClient, ReqwestProwlarrClient, ReqwestQbitClient, ReqwestRadarrClient,
+    ReqwestSabnzbdClient, ReqwestSeerrClient, ReqwestSonarrClient, SonarrClient,
+    UsenetServerParams,
 };
 use crate::setup::validator::validate_answers;
 
@@ -222,6 +224,28 @@ pub fn config_from_answers(
         .or_else(|| existing.map(|c| c.features.seerr_enabled))
         .unwrap_or(false);
 
+    let usenet_host = answers
+        .get_str("usenet_host")
+        .map(|s| s.trim().to_string())
+        .or_else(|| existing.map(|c| c.usenet.host.clone()))
+        .unwrap_or_default();
+    let usenet_port = answers
+        .get_str("usenet_port")
+        .and_then(|s| s.trim().parse::<u16>().ok())
+        .filter(|&p| p > 0)
+        .or_else(|| existing.map(|c| c.usenet.port))
+        .unwrap_or(563);
+    let usenet_ssl = answers
+        .get_bool("usenet_ssl")
+        .or_else(|| existing.map(|c| c.usenet.ssl))
+        .unwrap_or(true);
+    let usenet_connections = answers
+        .get_str("usenet_connections")
+        .and_then(|s| s.trim().parse::<u16>().ok())
+        .filter(|&c| c > 0)
+        .or_else(|| existing.map(|c| c.usenet.connections))
+        .unwrap_or(8);
+
     Ok(Config {
         schema_version: 2,
         installed: true,
@@ -256,6 +280,12 @@ pub fn config_from_answers(
             byparr_enabled,
             usenet_enabled,
         },
+        usenet: UsenetConfig {
+            host: usenet_host,
+            port: usenet_port,
+            ssl: usenet_ssl,
+            connections: usenet_connections,
+        },
         endpoints: existing.map(|c| c.endpoints.clone()).unwrap_or_default(),
         tmdb: existing.map(|c| c.tmdb.clone()).unwrap_or_default(),
     })
@@ -265,6 +295,7 @@ pub fn config_from_answers(
 pub struct SecretChanges {
     pub password_changed: bool,
     pub vpn_secret_changed: bool,
+    pub usenet_secret_changed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -281,15 +312,33 @@ pub struct ApplyPlan {
     pub wire_jellyfin: bool,
     pub wire_bazarr: bool,
     pub sync_recyclarr: bool,
+    #[serde(default)]
+    pub wire_sabnzbd: bool,
+    #[serde(default)]
+    pub unwire_sabnzbd: bool,
+    #[serde(default)]
+    pub wire_seerr: bool,
 }
 
 impl ApplyPlan {
     pub fn needs_radarr_client(&self) -> bool {
-        self.wire_radarr || self.wire_prowlarr || self.wire_bazarr || self.sync_recyclarr
+        self.wire_radarr
+            || self.wire_prowlarr
+            || self.wire_bazarr
+            || self.sync_recyclarr
+            || self.wire_sabnzbd
+            || self.unwire_sabnzbd
+            || self.wire_seerr
     }
 
     pub fn needs_sonarr_client(&self) -> bool {
-        self.wire_sonarr || self.wire_prowlarr || self.wire_bazarr || self.sync_recyclarr
+        self.wire_sonarr
+            || self.wire_prowlarr
+            || self.wire_bazarr
+            || self.sync_recyclarr
+            || self.wire_sabnzbd
+            || self.unwire_sabnzbd
+            || self.wire_seerr
     }
 }
 
@@ -315,6 +364,9 @@ pub fn compute_apply_plan(
             wire_jellyfin: true,
             wire_bazarr: true,
             sync_recyclarr: true,
+            wire_sabnzbd: next.features.usenet_enabled,
+            unwire_sabnzbd: false,
+            wire_seerr: next.features.seerr_enabled,
         };
     };
 
@@ -331,6 +383,9 @@ pub fn compute_apply_plan(
         || prev.media.subtitle_providers != next.media.subtitle_providers;
     let indexers_changed = prev.media.selected_indexers != next.media.selected_indexers;
     let features_changed = prev.features != next.features;
+    let usenet_toggled = prev.features.usenet_enabled != next.features.usenet_enabled;
+    let usenet_changed = usenet_toggled || prev.usenet != next.usenet || secrets.usenet_secret_changed;
+    let seerr_toggled = prev.features.seerr_enabled != next.features.seerr_enabled;
     let bazarr_port_changed = prev.endpoints.bazarr_url != next.endpoints.bazarr_url;
 
     let compose_up_all =
@@ -355,6 +410,11 @@ pub fn compute_apply_plan(
         wire_jellyfin: account_changed || gpu_changed || subtitles_changed || paths_changed,
         wire_bazarr: account_changed || subtitles_changed || paths_changed || bazarr_port_changed,
         sync_recyclarr: quality_changed || paths_changed,
+        wire_sabnzbd: next.features.usenet_enabled
+            && (account_changed || paths_changed || usenet_changed),
+        unwire_sabnzbd: prev.features.usenet_enabled && !next.features.usenet_enabled,
+        wire_seerr: next.features.seerr_enabled
+            && (account_changed || quality_changed || paths_changed || seerr_toggled),
     }
 }
 
@@ -390,6 +450,16 @@ async fn wait_arr_api_key(cfg: &Config, service: &str) -> Option<String> {
 async fn wait_bazarr_api_key(install_dir: &Path) -> Option<String> {
     for _ in 0..20 {
         if let Some(k) = read_bazarr_api_key(install_dir) {
+            return Some(k);
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    None
+}
+
+async fn wait_sabnzbd_api_key(install_dir: &Path) -> Option<String> {
+    for _ in 0..30 {
+        if let Some(k) = read_sabnzbd_api_key(install_dir) {
             return Some(k);
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
@@ -487,6 +557,8 @@ pub fn begin_setup(
     let prev_wg_key = read_trimmed_file(&secrets_dir.join("wireguard_private_key.txt"));
     let prev_ovpn_user = read_trimmed_file(&secrets_dir.join("openvpn_user.txt"));
     let prev_ovpn_pass = read_trimmed_file(&secrets_dir.join("openvpn_password.txt"));
+    let prev_usenet_user = read_trimmed_file(&secrets_dir.join("usenet_user.txt"));
+    let prev_usenet_pass = read_trimmed_file(&secrets_dir.join("usenet_password.txt"));
     let secret_changes = SecretChanges {
         password_changed: secret_value_changed(
             answers.get_str("auth_password"),
@@ -503,6 +575,12 @@ pub fn begin_setup(
                 answers.get_str("openvpn_password"),
                 prev_ovpn_pass.as_deref(),
             )),
+        usenet_secret_changed: cfg.features.usenet_enabled
+            && (secret_value_changed(answers.get_str("usenet_user"), prev_usenet_user.as_deref())
+                || secret_value_changed(
+                    answers.get_str("usenet_password"),
+                    prev_usenet_pass.as_deref(),
+                )),
     };
 
     let prior = if secret_changes.password_changed
@@ -558,6 +636,11 @@ async fn prepare_stack(
                 pending.capture(secrets_dir.join(name))?;
             }
         }
+        if cfg.features.usenet_enabled {
+            for name in ["usenet_user.txt", "usenet_password.txt"] {
+                pending.capture(secrets_dir.join(name))?;
+            }
+        }
     }
 
     write_private_file(
@@ -581,6 +664,16 @@ async fn prepare_stack(
         write_secret_preserving_existing(
             &secrets_dir.join("openvpn_password.txt"),
             answers.get_str("openvpn_password"),
+        )?;
+    }
+    if cfg.features.usenet_enabled {
+        write_secret_preserving_existing(
+            &secrets_dir.join("usenet_user.txt"),
+            answers.get_str("usenet_user"),
+        )?;
+        write_secret_preserving_existing(
+            &secrets_dir.join("usenet_password.txt"),
+            answers.get_str("usenet_password"),
         )?;
     }
 
@@ -628,6 +721,13 @@ async fn prepare_stack(
             &cfg.account.username,
             &effective_password,
             cfg.vpn.enabled,
+        )?;
+    }
+    if cfg.features.usenet_enabled && (plan.full_bootstrap || plan.wire_sabnzbd) {
+        write_sabnzbd_preconf(
+            &cfg.paths.install_dir,
+            &cfg.account.username,
+            &effective_password,
         )?;
     }
 
@@ -1408,9 +1508,176 @@ pub async fn run_setup(
         }
 
         // -----------------------------------------------------------------
-        // 8. Final CheckHealth on Radarr & Sonarr to clear boot warnings
+        // 8. SABnzbd Usenet downloader & Radarr/Sonarr client wiring
         // -----------------------------------------------------------------
-        if plan.wire_radarr || plan.wire_sonarr || plan.wire_prowlarr || plan.sync_recyclarr {
+        if plan.wire_sabnzbd {
+            events.publish(WsEvent::SetupPhase {
+                phase: "wiring".to_string(),
+                message: "Configuring SABnzbd (Usenet folders, categories & *arr clients)…"
+                    .to_string(),
+                progress_percent: 96,
+            });
+            events.publish(WsEvent::SetupService {
+                service: "sabnzbd".to_string(),
+                state: "configuring".to_string(),
+                detail: Some("waiting for sabnzbd.ini API key & wiring Radarr/Sonarr".to_string()),
+            });
+            if let Some(sab_key) = wait_sabnzbd_api_key(&cfg.paths.install_dir).await {
+                let _ = write_private_file(&secrets_dir.join("sabnzbd_api_key.txt"), &sab_key);
+                let sab = ReqwestSabnzbdClient::new(&cfg.endpoints.sabnzbd_url, sab_key.clone());
+                let usenet_user =
+                    read_trimmed_file(&secrets_dir.join("usenet_user.txt")).unwrap_or_default();
+                let usenet_pass =
+                    read_trimmed_file(&secrets_dir.join("usenet_password.txt")).unwrap_or_default();
+                let nntp = (!cfg.usenet.host.trim().is_empty()).then(|| UsenetServerParams {
+                    host: cfg.usenet.host.trim(),
+                    port: cfg.usenet.port,
+                    ssl: cfg.usenet.ssl,
+                    username: &usenet_user,
+                    password: &usenet_pass,
+                    connections: cfg.usenet.connections,
+                });
+
+                let mut sab_ok = true;
+                if let Err(e) = sab
+                    .wire_sabnzbd(&cfg.account.username, &effective_password, nntp)
+                    .await
+                {
+                    sab_ok = false;
+                    warnings.push(format!("SABnzbd wiring warning: {e}"));
+                }
+                if let Some(radarr) = &radarr_client {
+                    if let Err(e) = radarr.wire_sabnzbd_client(&sab_key).await {
+                        sab_ok = false;
+                        warnings.push(format!("Radarr SABnzbd client warning: {e}"));
+                    }
+                } else {
+                    sab_ok = false;
+                    warnings.push("SABnzbd wiring needs Radarr API key".to_string());
+                }
+                if let Some(sonarr) = &sonarr_client {
+                    if let Err(e) = sonarr.wire_sabnzbd_client(&sab_key).await {
+                        sab_ok = false;
+                        warnings.push(format!("Sonarr SABnzbd client warning: {e}"));
+                    }
+                } else {
+                    sab_ok = false;
+                    warnings.push("SABnzbd wiring needs Sonarr API key".to_string());
+                }
+
+                if sab_ok {
+                    job.done(config_path, "sabnzbd")?;
+                }
+                events.publish(WsEvent::SetupService {
+                    service: "sabnzbd".to_string(),
+                    state: if sab_ok { "ready" } else { "warning" }.to_string(),
+                    detail: Some(if sab_ok {
+                        "Usenet categories & Radarr/Sonarr clients ready".to_string()
+                    } else {
+                        "partial SABnzbd wiring — check logs or retry".to_string()
+                    }),
+                });
+            } else {
+                warnings.push("SABnzbd sabnzbd.ini api_key not generated yet".to_string());
+                events.publish(WsEvent::SetupService {
+                    service: "sabnzbd".to_string(),
+                    state: "warning".to_string(),
+                    detail: Some("sabnzbd.ini api_key missing".to_string()),
+                });
+            }
+        } else if plan.unwire_sabnzbd {
+            if let Some(radarr) = &radarr_client {
+                let _ = radarr.remove_sabnzbd_client().await;
+            }
+            if let Some(sonarr) = &sonarr_client {
+                let _ = sonarr.remove_sabnzbd_client().await;
+            }
+            job.done(config_path, "unwire_sabnzbd")?;
+        }
+
+        // -----------------------------------------------------------------
+        // 9. Seerr request portal (Jellyfin auth + Radarr/Sonarr profiles)
+        // -----------------------------------------------------------------
+        if plan.wire_seerr {
+            events.publish(WsEvent::SetupPhase {
+                phase: "wiring".to_string(),
+                message: "Configuring Seerr (Jellyfin auth, Radarr & Sonarr links)…".to_string(),
+                progress_percent: 97,
+            });
+            events.publish(WsEvent::SetupService {
+                service: "seerr".to_string(),
+                state: "configuring".to_string(),
+                detail: Some("connecting Jellyfin, Radarr & Sonarr".to_string()),
+            });
+
+            let (r_pref, r_fb) = quality_profile_target(
+                "radarr",
+                &cfg.media.quality_tier,
+                &cfg.media.quality_source,
+            );
+            let (s_pref, s_fb) = quality_profile_target(
+                "sonarr",
+                &cfg.media.quality_tier,
+                &cfg.media.quality_source,
+            );
+            let radarr_profile = match (&radarr_client, radarr_key.as_deref()) {
+                (Some(client), Some(key)) => client
+                    .list_quality_profiles()
+                    .await
+                    .ok()
+                    .and_then(|profiles| resolve_seerr_profile(&profiles, r_pref, r_fb))
+                    .map(|profile| (key, profile)),
+                _ => None,
+            };
+            let sonarr_profile = match (&sonarr_client, sonarr_key.as_deref()) {
+                (Some(client), Some(key)) => client
+                    .list_quality_profiles()
+                    .await
+                    .ok()
+                    .and_then(|profiles| resolve_seerr_profile(&profiles, s_pref, s_fb))
+                    .map(|profile| (key, profile)),
+                _ => None,
+            };
+
+            let seerr = ReqwestSeerrClient::new(&cfg.endpoints.seerr_url);
+            match seerr
+                .wire_seerr(
+                    &cfg.account.username,
+                    &effective_password,
+                    radarr_profile.as_ref().map(|(k, p)| (*k, p)),
+                    sonarr_profile.as_ref().map(|(k, p)| (*k, p)),
+                )
+                .await
+            {
+                Ok(()) => {
+                    job.done(config_path, "seerr")?;
+                    events.publish(WsEvent::SetupService {
+                        service: "seerr".to_string(),
+                        state: "ready".to_string(),
+                        detail: Some("Jellyfin, Radarr & Sonarr linked".to_string()),
+                    });
+                }
+                Err(e) => {
+                    warnings.push(format!("Seerr wiring warning: {e}"));
+                    events.publish(WsEvent::SetupService {
+                        service: "seerr".to_string(),
+                        state: "warning".to_string(),
+                        detail: Some(e.to_string()),
+                    });
+                }
+            }
+        }
+
+        // -----------------------------------------------------------------
+        // 10. Final CheckHealth on Radarr & Sonarr to clear boot warnings
+        // -----------------------------------------------------------------
+        if plan.wire_radarr
+            || plan.wire_sonarr
+            || plan.wire_prowlarr
+            || plan.sync_recyclarr
+            || plan.wire_sabnzbd
+            || plan.unwire_sabnzbd
+        {
             events.publish(WsEvent::SetupPhase {
                 phase: "wiring".to_string(),
                 message: "Running final Radarr/Sonarr health checks…".to_string(),
@@ -1516,6 +1783,7 @@ mod tests {
                 byparr_enabled: true,
                 usenet_enabled: false,
             },
+            usenet: UsenetConfig::default(),
             endpoints: EndpointsConfig::default(),
             tmdb: TmdbConfig::default(),
         }
@@ -1589,6 +1857,7 @@ mod tests {
             &SecretChanges {
                 password_changed: false,
                 vpn_secret_changed: true,
+                usenet_secret_changed: false,
             },
         );
         assert!(plan.vpn_changed);
@@ -1596,6 +1865,36 @@ mod tests {
         assert!(plan.compose_up_all);
         assert!(plan.wire_qbit && plan.wire_prowlarr && plan.wire_radarr && plan.wire_sonarr);
         assert!(!plan.wire_jellyfin && !plan.sync_recyclarr);
+    }
+
+    #[test]
+    fn enabling_seerr_and_usenet_wires_only_relevant_services() {
+        let prev = installed_cfg();
+        let mut next = prev.clone();
+        next.features.seerr_enabled = true;
+        next.features.usenet_enabled = true;
+
+        let plan = compute_apply_plan(Some(&prev), &next, &SecretChanges::default());
+        assert!(plan.compose_up_all);
+        assert!(plan.wire_seerr);
+        assert!(plan.wire_sabnzbd);
+        assert!(!plan.unwire_sabnzbd);
+        assert!(plan.needs_radarr_client() && plan.needs_sonarr_client());
+
+        // Disabling usenet triggers unwire_sabnzbd
+        let mut off = next.clone();
+        off.features.usenet_enabled = false;
+        let off_plan = compute_apply_plan(Some(&next), &off, &SecretChanges::default());
+        assert!(!off_plan.wire_sabnzbd);
+        assert!(off_plan.unwire_sabnzbd);
+
+        // Changing quality when Seerr is enabled updates Seerr too
+        let mut q = next.clone();
+        q.media.quality_tier = "1080p".to_string();
+        let q_plan = compute_apply_plan(Some(&next), &q, &SecretChanges::default());
+        assert!(q_plan.sync_recyclarr);
+        assert!(q_plan.wire_seerr);
+        assert!(!q_plan.wire_sabnzbd);
     }
 
     #[test]

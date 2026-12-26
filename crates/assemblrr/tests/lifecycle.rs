@@ -93,4 +93,12 @@ fn cli_reports_startup_errors_and_rejects_port_zero() {
     let help = daemon.run(&["daemon", "--help"], 0);
     let text = String::from_utf8_lossy(&help.stdout);
     assert!(text.contains("alias: up") && text.contains("alias: down"));
+
+    let top_help = daemon.run(&["--help"], 0);
+    let top_text = String::from_utf8_lossy(&top_help.stdout);
+    assert!(top_text.contains("tui") && top_text.contains("setup") && top_text.contains("logs"));
+
+    // Non-interactive invocations of the TUI fail fast with a clear TTY message.
+    let no_tty = daemon.run(&[], 1);
+    assert!(String::from_utf8_lossy(&no_tty.stderr).contains("TTY"));
 }

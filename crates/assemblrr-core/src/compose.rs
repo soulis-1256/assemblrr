@@ -126,6 +126,9 @@ pub fn ensure_media_directories(media_dir: &Path) -> CoreResult<()> {
         "torrents/movies",
         "torrents/tv",
         "torrents/incomplete",
+        "usenet/incomplete",
+        "usenet/complete/movies",
+        "usenet/complete/tv",
         "media/movies",
         "media/tv",
     ] {
@@ -160,7 +163,7 @@ mod tests {
     use super::*;
     use crate::config::{
         AccountConfig, EndpointsConfig, FeaturesConfig, MediaConfig, PathsConfig, TmdbConfig,
-        VpnConfig,
+        UsenetConfig, VpnConfig,
     };
 
     fn sample_cfg() -> Config {
@@ -188,6 +191,7 @@ mod tests {
             },
             vpn: VpnConfig::default(),
             features: FeaturesConfig::default(),
+            usenet: UsenetConfig::default(),
             endpoints: EndpointsConfig::default(),
             tmdb: TmdbConfig::default(),
         }

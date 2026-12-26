@@ -77,6 +77,9 @@ impl PendingApply {
             (p.wire_jellyfin, "jellyfin"),
             (p.wire_bazarr, "bazarr"),
             (p.sync_recyclarr, "recyclarr"),
+            (p.wire_sabnzbd, "sabnzbd"),
+            (p.unwire_sabnzbd, "unwire_sabnzbd"),
+            (p.wire_seerr, "seerr"),
         ] {
             if needed {
                 remaining.push(name.to_string());
@@ -110,8 +113,17 @@ impl PendingApply {
             "wireguard_private_key",
             "openvpn_user",
             "openvpn_password",
+            "usenet_user",
+            "usenet_password",
         ] {
-            if key != "auth_password" && !target.vpn.enabled {
+            if matches!(
+                key,
+                "wireguard_private_key" | "openvpn_user" | "openvpn_password"
+            ) && !target.vpn.enabled
+            {
+                continue;
+            }
+            if matches!(key, "usenet_user" | "usenet_password") && !target.features.usenet_enabled {
                 continue;
             }
             if let Some(value) = answers.get_str(key).filter(|s| !s.trim().is_empty()) {
@@ -140,6 +152,9 @@ impl PendingApply {
             p.wire_jellyfin |= old.plan.wire_jellyfin;
             p.wire_bazarr |= old.plan.wire_bazarr;
             p.sync_recyclarr |= old.plan.sync_recyclarr;
+            p.wire_sabnzbd |= old.plan.wire_sabnzbd && job.target.features.usenet_enabled;
+            p.unwire_sabnzbd |= old.plan.unwire_sabnzbd && !job.target.features.usenet_enabled;
+            p.wire_seerr |= old.plan.wire_seerr && job.target.features.seerr_enabled;
             if old.plan.compose_up_all {
                 p.compose_up_all = true;
                 p.run_vpn_gate = job.target.vpn.enabled;
@@ -200,6 +215,9 @@ impl PendingApply {
             }
             "bazarr" => self.plan.wire_bazarr = false,
             "recyclarr" => self.plan.sync_recyclarr = false,
+            "sabnzbd" => self.plan.wire_sabnzbd = false,
+            "unwire_sabnzbd" => self.plan.unwire_sabnzbd = false,
+            "seerr" => self.plan.wire_seerr = false,
             _ => unreachable!("unknown apply step"),
         }
         self.completed.push(service.into());

@@ -49,6 +49,10 @@ pub fn validate_answers(
                 && answers
                     .get_str(&field.id)
                     .is_none_or(|s| s.trim().is_empty())
+                && (!matches!(field.id.as_str(), "usenet_user" | "usenet_password")
+                    || answers
+                        .get_str("usenet_host")
+                        .is_some_and(|h| !h.trim().is_empty()))
             {
                 errors.push(FieldValidationError {
                     field_id: field.id.clone(),
@@ -110,6 +114,22 @@ pub fn validate_answers(
                                     errors.push(FieldValidationError {
                                         field_id: field.id.clone(),
                                         message: "Username must not contain spaces".to_string(),
+                                    });
+                                }
+                            }
+                        } else if matches!(field.id.as_str(), "usenet_port" | "usenet_connections")
+                        {
+                            if let Some(s) = v.as_str() {
+                                let trimmed = s.trim();
+                                if !trimmed.is_empty()
+                                    && trimmed.parse::<u16>().ok().filter(|&n| n > 0).is_none()
+                                {
+                                    errors.push(FieldValidationError {
+                                        field_id: field.id.clone(),
+                                        message: format!(
+                                            "{} must be a number between 1 and 65535",
+                                            field.label
+                                        ),
                                     });
                                 }
                             }

@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use assemblrr_core::config::read_trimmed_file;
 use assemblrr_protocol::{
-    ApiErrorResponse, HealthResponse, StackActionResponse, StackStatusResponse,
+    ApiErrorResponse, HealthResponse, ServiceLogsResponse, StackActionResponse, StackStatusResponse,
 };
 use reqwest::Client;
 use tokio::io::AsyncReadExt;
@@ -161,6 +161,105 @@ pub async fn cmd_daemon_status(port: u16, state_dir: &Path) -> Result<(), String
         health.version, health.installed
     );
     Ok(())
+}
+
+pub async fn cmd_logs(
+    port: u16,
+    state_dir: &Path,
+    service: &str,
+    tail: u32,
+) -> Result<(), String> {
+    let token = read_daemon_token(state_dir)?;
+    let url = format!("http://127.0.0.1:{port}/v1/stack/logs/{service}?tail={tail}");
+    let resp = loopback_client(Duration::from_secs(30))?
+        .get(url)
+        .bearer_auth(token)
+        .send()
+        .await
+        .map_err(|e| format!("Failed to reach assemblrr daemon: {e}"))?;
+    let logs: ServiceLogsResponse = checked(resp)
+        .await?
+        .json()
+        .await
+        .map_err(|e| e.to_string())?;
+    println!("{}", logs.logs);
+    Ok(())
+}
+
+/// Ensures a reachable, authenticated daemon is running on `127.0.0.1:<port>`,
+/// starting one quietly in the background if needed. Returns `(health, token)`.
+pub async fn ensure_daemon_for_tui(
+    port: u16,
+    config: &Path,
+    state_dir: &Path,
+) -> Result<(HealthResponse, String), String> {
+    let client = loopback_client(Duration::from_secs(3))?;
+    if listening(port).await? {
+        let health = probe(&client, port, state_dir).await?;
+        let token = read_daemon_token(state_dir)?;
+        return Ok((health, token));
+    }
+
+    let exe = std::env::current_exe().map_err(|e| format!("Cannot locate assemblrr: {e}"))?;
+    let mut command = tokio::process::Command::new(exe);
+    command
+        .args(["daemon", "run", "--port"])
+        .arg(port.to_string())
+        .arg("--config")
+        .arg(config)
+        .arg("--state-dir")
+        .arg(state_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    command.process_group(0);
+    #[cfg(windows)]
+    command.creation_flags(0x0800_0000);
+
+    let mut child = command
+        .spawn()
+        .map_err(|e| format!("Cannot start daemon: {e}"))?;
+    let ready = tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+                let mut reason = String::new();
+                if let Some(mut stderr) = child.stderr.take() {
+                    let _ = stderr.read_to_string(&mut reason).await;
+                }
+                return Err(format!("Daemon exited ({status}): {}", reason.trim()));
+            }
+            if let Ok(health) = probe(&client, port, state_dir).await {
+                let token = read_daemon_token(state_dir)?;
+                return Ok((health, token));
+            }
+            tokio::time::sleep(Duration::from_millis(75)).await;
+        }
+    })
+    .await;
+    match ready {
+        Ok(Ok(pair)) => Ok(pair),
+        Ok(Err(err)) => Err(err),
+        Err(_) => {
+            let _ = child.kill().await;
+            Err(format!(
+                "Daemon on port {port} did not become ready. Use 'assemblrr daemon run' to inspect startup."
+            ))
+        }
+    }
+}
+
+pub fn daemon_service_installed() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        dirs::config_dir()
+            .map(|d| d.join("systemd/user/assemblrr.service").exists())
+            .unwrap_or(false)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
 }
 
 pub async fn cmd_daemon_start(port: u16, config: &Path, state_dir: &Path) -> Result<(), String> {

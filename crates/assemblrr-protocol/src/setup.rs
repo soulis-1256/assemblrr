@@ -162,7 +162,7 @@ pub struct SetupStatus {
     pub pending: Option<SetupRecovery>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ResumeSetupRequest {
     pub id: String,
 }

@@ -1,5 +1,6 @@
 mod cli;
 mod daemon;
+mod tui;
 
 use std::path::PathBuf;
 
@@ -11,7 +12,7 @@ use tracing_subscriber::EnvFilter;
 #[command(
     name = "assemblrr",
     version,
-    about = "User-level personal media stack daemon and CLI"
+    about = "User-level personal media stack daemon, CLI, and terminal UI"
 )]
 struct Cli {
     /// Port for the local loopback daemon API (127.0.0.1:<port>)
@@ -26,12 +27,17 @@ struct Cli {
     #[arg(long, global = true, env = "ASSEMBLRR_STATE_DIR")]
     state_dir: Option<PathBuf>,
 
+    /// Command to run (launches the interactive ratatui console when omitted)
     #[command(subcommand)]
-    command: Commands,
+    command: Option<Commands>,
 }
 
 #[derive(Debug, Subcommand)]
 enum Commands {
+    /// Launch the interactive ratatui terminal console (default when no subcommand is given)
+    Tui,
+    /// Open the interactive guided setup wizard in the terminal UI
+    Setup,
     /// Run or manage the user-level HTTP + WebSocket daemon on 127.0.0.1
     Daemon {
         #[command(subcommand)]
@@ -47,6 +53,14 @@ enum Commands {
     Stop,
     /// Restart the Docker Compose stack via the daemon
     Restart,
+    /// Print recent container logs for a service via the daemon
+    Logs {
+        /// Container / service name (e.g. jellyfin, gluetun, radarr, seerr)
+        service: String,
+        /// Number of recent lines to display
+        #[arg(long, default_value_t = 200)]
+        tail: u32,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -69,18 +83,25 @@ enum DaemonCommand {
 
 #[tokio::main]
 async fn main() {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .init();
-
     let cli = Cli::parse();
     let config_path = cli.config.unwrap_or_else(Config::default_config_path);
     let state_dir = cli.state_dir.unwrap_or_else(Config::default_state_dir);
 
+    let is_tui = matches!(cli.command, None | Some(Commands::Tui) | Some(Commands::Setup));
+    if !is_tui {
+        tracing_subscriber::fmt()
+            .with_env_filter(
+                EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+            )
+            .init();
+    }
+
     let result = match cli.command {
-        Commands::Daemon { action } => match action.unwrap_or(DaemonCommand::Run) {
+        None | Some(Commands::Tui) => {
+            tui::run_tui(cli.port, &config_path, &state_dir, false).await
+        }
+        Some(Commands::Setup) => tui::run_tui(cli.port, &config_path, &state_dir, true).await,
+        Some(Commands::Daemon { action }) => match action.unwrap_or(DaemonCommand::Run) {
             DaemonCommand::Run => daemon::run_daemon(cli.port, config_path, state_dir).await,
             DaemonCommand::Start => cli::cmd_daemon_start(cli.port, &config_path, &state_dir).await,
             DaemonCommand::Stop => cli::cmd_daemon_stop(cli.port, &state_dir).await,
@@ -88,10 +109,13 @@ async fn main() {
             DaemonCommand::Install => cli::cmd_daemon_install().await,
             DaemonCommand::Uninstall => cli::cmd_daemon_uninstall(cli.port, &state_dir).await,
         },
-        Commands::Status => cli::cmd_status(cli.port, &state_dir).await,
-        Commands::Start => cli::cmd_stack_action(cli.port, &state_dir, "start").await,
-        Commands::Stop => cli::cmd_stack_action(cli.port, &state_dir, "stop").await,
-        Commands::Restart => cli::cmd_stack_action(cli.port, &state_dir, "restart").await,
+        Some(Commands::Status) => cli::cmd_status(cli.port, &state_dir).await,
+        Some(Commands::Start) => cli::cmd_stack_action(cli.port, &state_dir, "start").await,
+        Some(Commands::Stop) => cli::cmd_stack_action(cli.port, &state_dir, "stop").await,
+        Some(Commands::Restart) => cli::cmd_stack_action(cli.port, &state_dir, "restart").await,
+        Some(Commands::Logs { service, tail }) => {
+            cli::cmd_logs(cli.port, &state_dir, &service, tail).await
+        }
     };
 
     if let Err(err) = result {

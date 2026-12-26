@@ -25,6 +25,8 @@ pub struct Config {
     #[serde(default)]
     pub features: FeaturesConfig,
     #[serde(default)]
+    pub usenet: UsenetConfig,
+    #[serde(default)]
     pub endpoints: EndpointsConfig,
     #[serde(default)]
     pub tmdb: TmdbConfig,
@@ -143,6 +145,41 @@ pub struct FeaturesConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UsenetConfig {
+    #[serde(default)]
+    pub host: String,
+    #[serde(default = "default_usenet_port")]
+    pub port: u16,
+    #[serde(default = "default_usenet_ssl")]
+    pub ssl: bool,
+    #[serde(default = "default_usenet_connections")]
+    pub connections: u16,
+}
+
+fn default_usenet_port() -> u16 {
+    563
+}
+
+fn default_usenet_ssl() -> bool {
+    true
+}
+
+fn default_usenet_connections() -> u16 {
+    8
+}
+
+impl Default for UsenetConfig {
+    fn default() -> Self {
+        Self {
+            host: String::new(),
+            port: default_usenet_port(),
+            ssl: default_usenet_ssl(),
+            connections: default_usenet_connections(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct EndpointsConfig {
     #[serde(default = "default_jellyfin_url")]
     pub jellyfin_url: String,
@@ -156,6 +193,10 @@ pub struct EndpointsConfig {
     pub bazarr_url: String,
     #[serde(default = "default_qbit_url")]
     pub qbit_url: String,
+    #[serde(default = "default_seerr_url")]
+    pub seerr_url: String,
+    #[serde(default = "default_sabnzbd_url")]
+    pub sabnzbd_url: String,
 }
 
 fn default_jellyfin_url() -> String {
@@ -176,6 +217,12 @@ fn default_bazarr_url() -> String {
 fn default_qbit_url() -> String {
     "http://127.0.0.1:8081".to_string()
 }
+fn default_seerr_url() -> String {
+    "http://127.0.0.1:5055".to_string()
+}
+fn default_sabnzbd_url() -> String {
+    "http://127.0.0.1:8085".to_string()
+}
 
 impl Default for EndpointsConfig {
     fn default() -> Self {
@@ -186,6 +233,8 @@ impl Default for EndpointsConfig {
             prowlarr_url: default_prowlarr_url(),
             bazarr_url: default_bazarr_url(),
             qbit_url: default_qbit_url(),
+            seerr_url: default_seerr_url(),
+            sabnzbd_url: default_sabnzbd_url(),
         }
     }
 }
@@ -500,6 +549,7 @@ mod tests {
                 port_forwarding: false,
             },
             features: FeaturesConfig::default(),
+            usenet: UsenetConfig::default(),
             endpoints: EndpointsConfig::default(),
             tmdb: TmdbConfig::default(),
         };

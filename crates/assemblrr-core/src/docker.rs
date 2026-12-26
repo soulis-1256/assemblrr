@@ -402,13 +402,13 @@ pub fn expected_services(cfg: Option<&Config>) -> Vec<(&'static str, &'static st
             svcs.push(("deunhealth", "Deunhealth", None));
         }
         if c.features.seerr_enabled {
-            svcs.push(("seerr", "Seerr", Some("http://127.0.0.1:5055".to_string())));
+            svcs.push(("seerr", "Seerr", Some(c.endpoints.seerr_url.clone())));
         }
         if c.features.byparr_enabled {
             svcs.push(("byparr", "Byparr", None));
         }
         if c.features.usenet_enabled {
-            svcs.push(("sabnzbd", "SABnzbd", Some("http://127.0.0.1:8085".to_string())));
+            svcs.push(("sabnzbd", "SABnzbd", Some(c.endpoints.sabnzbd_url.clone())));
         }
     }
 

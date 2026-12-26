@@ -581,9 +581,11 @@ mod tests {
             .steps
             .iter()
             .flat_map(|s| &s.fields)
-            .find(|f| f.id == "seerr_enabled")
-            .unwrap();
-        assert_eq!(seerr_field.default_value, Some(serde_json::json!(false)));
+            .find(|f| f.id == "seerr_enabled");
+        assert!(
+            seerr_field.is_none(),
+            "naelu setup schema should omit seerr_enabled"
+        );
 
         let cli_authed = app
             .oneshot(
