@@ -11,6 +11,7 @@ use crate::error::CoreResult;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct TmdbSummary {
+    pub genres: Vec<String>,
     pub media_type: MediaType,
     pub tmdb_id: u64,
     pub title: String,
@@ -108,6 +109,7 @@ pub struct JellyfinAuthSession {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JellyfinLibraryItem {
+    pub genres: Vec<String>,
     pub id: String,
     pub item_type: String,
     pub name: String,

@@ -1076,6 +1076,7 @@ fn merge_summary(
         media_type: summary.media_type,
         tmdb_id: summary.tmdb_id,
         title: summary.title.clone(),
+        genres: summary.genres.clone(),
         subtitle: None,
         overview: Some(summary.overview.clone()),
         year: summary.year,
@@ -1212,6 +1213,7 @@ fn jellyfin_item_to_catalog_item(
         title,
         subtitle,
         overview: item.overview.clone(),
+        genres: item.genres.clone(),
         year: item.year,
         rating: None,
         poster_url: Some(format!("{jellyfin_base}/Items/{img_id}/Images/Primary?maxWidth=480")),
@@ -1237,6 +1239,7 @@ mod tests {
         async fn trending_movies(&self) -> CoreResult<Vec<TmdbSummary>> {
             Ok(vec![
                 TmdbSummary {
+                    genres: vec![],
                     media_type: MediaType::Movie,
                     tmdb_id: 100,
                     title: "Available Movie".into(),
@@ -1247,6 +1250,7 @@ mod tests {
                     backdrop_path: Some("/ab.jpg".into()),
                 },
                 TmdbSummary {
+                    genres: vec![],
                     media_type: MediaType::Movie,
                     tmdb_id: 200,
                     title: "Downloading Movie".into(),
@@ -1257,6 +1261,7 @@ mod tests {
                     backdrop_path: None,
                 },
                 TmdbSummary {
+                    genres: vec![],
                     media_type: MediaType::Movie,
                     tmdb_id: 300,
                     title: "Unrequested Movie".into(),
@@ -1366,6 +1371,7 @@ mod tests {
         }
         async fn list_movies(&self, _: &str) -> CoreResult<Vec<JellyfinLibraryItem>> {
             Ok(vec![JellyfinLibraryItem {
+                genres: vec![],
                 id: "jf-m-100".into(),
                 item_type: "Movie".into(),
                 name: "Available Movie".into(),
@@ -1383,6 +1389,7 @@ mod tests {
         }
         async fn list_series(&self, _: &str) -> CoreResult<Vec<JellyfinLibraryItem>> {
             Ok(vec![JellyfinLibraryItem {
+                genres: vec![],
                 id: "jf-s-50".into(),
                 item_type: "Series".into(),
                 name: "Partial Show".into(),
@@ -1406,6 +1413,7 @@ mod tests {
         ) -> CoreResult<Vec<JellyfinLibraryItem>> {
             Ok(vec![
                 JellyfinLibraryItem {
+                    genres: vec![],
                     id: "ep-1-1".into(),
                     item_type: "Episode".into(),
                     name: "S1E1".into(),
@@ -1421,6 +1429,7 @@ mod tests {
                     runtime_ticks: 30_000_000_000,
                 },
                 JellyfinLibraryItem {
+                    genres: vec![],
                     id: "ep-1-2".into(),
                     item_type: "Episode".into(),
                     name: "S1E2".into(),
@@ -1988,6 +1997,7 @@ mod tests {
             }
             async fn resume_items(&self, _: &str, _: &str) -> CoreResult<Vec<JellyfinLibraryItem>> {
                 Ok(vec![JellyfinLibraryItem {
+                    genres: vec![],
                     id: "ep-s1e2".into(),
                     item_type: "Episode".into(),
                     name: "The Sorting Hat".into(),
@@ -2012,6 +2022,7 @@ mod tests {
             }
             async fn list_series(&self, _: &str) -> CoreResult<Vec<JellyfinLibraryItem>> {
                 Ok(vec![JellyfinLibraryItem {
+                    genres: vec![],
                     id: "series-hp".into(),
                     item_type: "Series".into(),
                     name: "Harry Potter".into(),

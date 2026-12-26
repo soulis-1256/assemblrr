@@ -232,6 +232,7 @@ mod tests {
         ) -> CoreResult<Vec<JellyfinLibraryItem>> {
             Ok(vec![
                 JellyfinLibraryItem {
+                    genres: vec![],
                     id: "ep1".into(),
                     item_type: "Episode".into(),
                     name: "Pilot".into(),
@@ -247,6 +248,7 @@ mod tests {
                     runtime_ticks: 0,
                 },
                 JellyfinLibraryItem {
+                    genres: vec![],
                     id: "ep2".into(),
                     item_type: "Episode".into(),
                     name: "Second".into(),

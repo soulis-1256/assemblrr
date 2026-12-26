@@ -35,6 +35,8 @@ pub struct CatalogItem {
     pub media_type: MediaType,
     pub tmdb_id: u64,
     pub title: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub genres: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub subtitle: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

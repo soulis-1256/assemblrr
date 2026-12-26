@@ -792,7 +792,7 @@ impl JellyfinClient for ReqwestJellyfinClient {
     async fn list_movies(&self, token: &str) -> CoreResult<Vec<JellyfinLibraryItem>> {
         let raw: RawItemsResponse = self
             .get_json(
-                "/Items?Recursive=true&IncludeItemTypes=Movie&Fields=ProviderIds,Overview,RunTimeTicks,UserData",
+                "/Items?Recursive=true&IncludeItemTypes=Movie&Fields=ProviderIds,Genres,Overview,RunTimeTicks,UserData",
                 Some(token),
             )
             .await?;
@@ -802,7 +802,7 @@ impl JellyfinClient for ReqwestJellyfinClient {
     async fn list_series(&self, token: &str) -> CoreResult<Vec<JellyfinLibraryItem>> {
         let raw: RawItemsResponse = self
             .get_json(
-                "/Items?Recursive=true&IncludeItemTypes=Series&Fields=ProviderIds,Overview,UserData",
+                "/Items?Recursive=true&IncludeItemTypes=Series&Fields=ProviderIds,Genres,Overview,UserData",
                 Some(token),
             )
             .await?;
@@ -1126,6 +1126,7 @@ struct RawUserData {
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct RawItem {
+    genres: Option<Vec<String>>,
     id: String,
     #[serde(rename = "Type")]
     item_type: Option<String>,
@@ -1147,6 +1148,7 @@ impl From<RawItem> for JellyfinLibraryItem {
         let tvdb_id = parse_provider_u64(&raw.provider_ids, "Tvdb");
         Self {
             id: raw.id,
+            genres: raw.genres.unwrap_or_default(),
             item_type: raw.item_type.unwrap_or_default(),
             name: raw.name.unwrap_or_default(),
             series_name: raw.series_name,

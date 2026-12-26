@@ -347,6 +347,8 @@ struct TmdbPagedResults {
 
 #[derive(Deserialize)]
 struct RawSearchItem {
+    #[serde(default)]
+    genre_ids: Vec<u64>,
     id: u64,
     media_type: Option<String>,
     title: Option<String>,
@@ -378,6 +380,7 @@ impl RawSearchItem {
             MediaType::Tv => parse_year(self.first_air_date.as_deref()),
         };
         Some(TmdbSummary {
+            genres: self.genre_ids.into_iter().filter_map(genre_name).map(str::to_owned).collect(),
             media_type,
             tmdb_id: self.id,
             title,
@@ -387,6 +390,53 @@ impl RawSearchItem {
             poster_path: self.poster_path,
             backdrop_path: self.backdrop_path,
         })
+    }
+}
+
+// TMDB list responses use numeric IDs. The movie and TV lists share a
+// namespace, so summaries can expose the same names as detail responses.
+fn genre_name(id: u64) -> Option<&'static str> {
+    Some(match id {
+        12 => "Adventure",
+        14 => "Fantasy",
+        16 => "Animation",
+        18 => "Drama",
+        27 => "Horror",
+        28 => "Action",
+        35 => "Comedy",
+        36 => "History",
+        37 => "Western",
+        53 => "Thriller",
+        80 => "Crime",
+        99 => "Documentary",
+        878 => "Science Fiction",
+        9648 => "Mystery",
+        10402 => "Music",
+        10749 => "Romance",
+        10751 => "Family",
+        10752 => "War",
+        10759 => "Action & Adventure",
+        10762 => "Kids",
+        10763 => "News",
+        10764 => "Reality",
+        10765 => "Sci-Fi & Fantasy",
+        10766 => "Soap",
+        10767 => "Talk",
+        10768 => "War & Politics",
+        10770 => "TV Movie",
+        _ => return None,
+    })
+}
+
+#[test]
+fn summary_genres_accept_movie_tv_missing_and_unknown_ids() {
+    for (json, kind, expected) in [
+        (r#"{"id":1,"title":"Film","genre_ids":[28,35,99999]}"#, MediaType::Movie, vec!["Action", "Comedy"]),
+        (r#"{"id":2,"name":"Show","genre_ids":[10765]}"#, MediaType::Tv, vec!["Sci-Fi & Fantasy"]),
+        (r#"{"id":3,"name":"Show"}"#, MediaType::Tv, vec![]),
+    ] {
+        let raw: RawSearchItem = serde_json::from_str(json).unwrap();
+        assert_eq!(raw.into_summary(Some(kind)).unwrap().genres, expected);
     }
 }
 

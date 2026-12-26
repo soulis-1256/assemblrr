@@ -1781,6 +1781,7 @@ mod tests {
         }
         async fn list_movies(&self, _: &str) -> CoreResult<Vec<JellyfinLibraryItem>> {
             Ok(vec![JellyfinLibraryItem {
+                genres: vec![],
                 id: "jf-dune".into(),
                 item_type: "Movie".into(),
                 name: "Dune".into(),
