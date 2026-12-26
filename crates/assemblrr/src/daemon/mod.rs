@@ -4,15 +4,16 @@ pub mod routes;
 pub mod state;
 
 use std::fs;
+use std::io::ErrorKind;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use assemblrr_core::config::{set_dir_mode_0700, write_private_file, Config};
+use assemblrr_core::config::{read_trimmed_file, set_dir_mode_0700, write_private_file, Config};
 use assemblrr_core::docker::{build_stack_status, CliDockerRunner, DockerRunner};
 use assemblrr_core::events::EventBus;
-use assemblrr_protocol::WsEvent;
+use assemblrr_protocol::{HealthResponse, WsEvent};
 use axum::middleware;
 use axum::routing::{delete, get, post};
 use axum::Router;
@@ -94,6 +95,19 @@ pub fn build_router(state: Arc<AppState>) -> Router {
 }
 
 pub async fn run_daemon(port: u16, config_path: PathBuf, state_dir: PathBuf) -> Result<(), String> {
+    // Bind loopback port BEFORE touching daemon.token or spawning background
+    // watchers so a duplicate invocation can never clobber a live daemon's token.
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let listener = match TcpListener::bind(addr).await {
+        Ok(l) => l,
+        Err(e) if e.kind() == ErrorKind::AddrInUse => {
+            return Err(describe_addr_in_use(port, addr, &e).await);
+        }
+        Err(e) => return Err(format!("failed to bind {addr}: {e}")),
+    };
+
+    let initial_cfg = Config::load(&config_path).map_err(|e| e.to_string())?;
+
     fs::create_dir_all(&state_dir).map_err(|e| format!("create state dir failed: {e}"))?;
     set_dir_mode_0700(&state_dir);
 
@@ -101,13 +115,12 @@ pub async fn run_daemon(port: u16, config_path: PathBuf, state_dir: PathBuf) -> 
     let token_path = state_dir.join("daemon.token");
     write_private_file(&token_path, &token).map_err(|e| format!("write daemon.token failed: {e}"))?;
 
-    let initial_cfg = Config::load(&config_path).map_err(|e| e.to_string())?;
     let docker: Arc<dyn DockerRunner> = Arc::new(CliDockerRunner);
     let events = EventBus::new(256);
 
     let state = Arc::new(AppState::new(
         port,
-        token,
+        token.clone(),
         config_path.clone(),
         initial_cfg,
         docker,
@@ -117,10 +130,6 @@ pub async fn run_daemon(port: u16, config_path: PathBuf, state_dir: PathBuf) -> 
     spawn_background_watchers(state.clone());
 
     let app = build_router(state);
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    let listener = TcpListener::bind(addr)
-        .await
-        .map_err(|e| format!("failed to bind {addr}: {e}"))?;
 
     info!(
         "assemblrr daemon v{} listening on http://{} (token: {}, config: {})",
@@ -130,9 +139,64 @@ pub async fn run_daemon(port: u16, config_path: PathBuf, state_dir: PathBuf) -> 
         config_path.display(),
     );
 
-    axum::serve(listener, app)
+    let serve_result = axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
         .await
-        .map_err(|e| format!("daemon server error: {e}"))
+        .map_err(|e| format!("daemon server error: {e}"));
+
+    remove_owned_token_file(&token_path, &token);
+    serve_result
+}
+
+async fn describe_addr_in_use(port: u16, addr: SocketAddr, err: &std::io::Error) -> String {
+    let url = format!("http://127.0.0.1:{port}/v1/health");
+    if let Ok(client) = reqwest::Client::builder()
+        .timeout(Duration::from_secs(1))
+        .build()
+    {
+        if let Ok(resp) = client.get(&url).send().await {
+            if resp.status().is_success() {
+                if let Ok(health) = resp.json::<HealthResponse>().await {
+                    return format!(
+                        "assemblrr daemon v{} is already running on http://{addr}",
+                        health.version
+                    );
+                }
+            }
+        }
+    }
+    format!("failed to bind {addr}: {err}")
+}
+
+fn remove_owned_token_file(token_path: &Path, expected_token: &str) {
+    if read_trimmed_file(token_path).as_deref() == Some(expected_token) {
+        let _ = fs::remove_file(token_path);
+    }
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        () = ctrl_c => {}
+        () = terminate => {}
+    }
 }
 
 fn spawn_background_watchers(state: Arc<AppState>) {
@@ -157,12 +221,18 @@ fn spawn_background_watchers(state: Arc<AppState>) {
         }
     });
 
-    // Stack container health watcher
+    // Stack container health watcher — only query Docker when at least one
+    // WebSocket client is connected so socket-activated docker.service stays
+    // idle while naelu is closed.
     let stack_state = state;
     tokio::spawn(async move {
         let mut prev_services = Vec::new();
         loop {
             tokio::time::sleep(Duration::from_secs(10)).await;
+            if !stack_state.events.has_subscribers() {
+                prev_services.clear();
+                continue;
+            }
             let cfg = stack_state.current_config().await;
             let docker_ok = stack_state.docker.is_available().await;
             let rows = if docker_ok {
@@ -330,5 +400,53 @@ mod tests {
             .find(|f| f.id == "seerr_enabled")
             .unwrap();
         assert_eq!(cli_seerr.default_value, Some(serde_json::json!(true)));
+    }
+
+    #[tokio::test]
+    async fn duplicate_run_daemon_does_not_clobber_existing_token() {
+        let dir = tempdir().unwrap();
+        let state_dir = dir.path().join("state");
+        let cfg_path = dir.path().join("config.toml");
+        fs::create_dir_all(&state_dir).unwrap();
+        let token_path = state_dir.join("daemon.token");
+        write_private_file(&token_path, "live-daemon-token-value").unwrap();
+
+        // Occupy a loopback port with a mock assemblrr health server
+        let occupied = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
+        let port = occupied.local_addr().unwrap().port();
+        let app = test_app();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(occupied, app).await;
+        });
+
+        let err = run_daemon(port, cfg_path, state_dir)
+            .await
+            .expect_err("second daemon on occupied port must fail");
+        assert!(
+            err.contains("already running"),
+            "expected friendly already-running message, got: {err}"
+        );
+        assert_eq!(
+            read_trimmed_file(&token_path).as_deref(),
+            Some("live-daemon-token-value"),
+            "existing daemon.token must not be overwritten when bind fails"
+        );
+
+        server.abort();
+    }
+
+    #[test]
+    fn remove_owned_token_file_only_removes_matching_token() {
+        let dir = tempdir().unwrap();
+        let token_path = dir.path().join("daemon.token");
+        write_private_file(&token_path, "token-b").unwrap();
+
+        remove_owned_token_file(&token_path, "token-a");
+        assert!(token_path.exists());
+
+        remove_owned_token_file(&token_path, "token-b");
+        assert!(!token_path.exists());
     }
 }
