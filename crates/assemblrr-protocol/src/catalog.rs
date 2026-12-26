@@ -226,6 +226,14 @@ pub struct CancelRequestResponse {
     pub message: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DeleteLibraryResponse {
+    pub media_type: MediaType,
+    pub tmdb_id: u64,
+    pub deleted: bool,
+    pub message: String,
+}
+
 /// Monitored titles with missing files and no current transfer.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PendingRequest {

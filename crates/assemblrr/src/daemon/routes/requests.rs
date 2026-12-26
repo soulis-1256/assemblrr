@@ -2,10 +2,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use assemblrr_protocol::{
-    CancelRequestResponse, CreateRequestPayload, CreateRequestResponse, DownloadsResponse,
-    PendingRequestsResponse, RetrySearchPayload, RetrySearchResponse,
+    CancelRequestResponse, CreateRequestPayload, CreateRequestResponse, DeleteLibraryResponse,
+    DownloadsResponse, MediaType, PendingRequestsResponse, RetrySearchPayload, RetrySearchResponse,
 };
 use axum::extract::{Path, State};
+use axum::http::HeaderMap;
 use axum::Json;
 
 use crate::daemon::error::DaemonApiError;
@@ -76,4 +77,34 @@ pub async fn retry_pending(
     let response = engine.retry_pending(&id).await?;
     spawn_followup_queue_polls(state);
     Ok(Json(response))
+}
+
+pub async fn delete_library_item(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((media_type, tmdb_id)): Path<(String, u64)>,
+) -> Result<Json<DeleteLibraryResponse>, DaemonApiError> {
+    let parsed_type = match media_type.as_str() {
+        "movie" => MediaType::Movie,
+        "tv" => MediaType::Tv,
+        _ => {
+            return Err(assemblrr_core::CoreError::Validation(format!(
+                "Invalid media type '{media_type}' (expected 'movie' or 'tv')"
+            ))
+            .into());
+        }
+    };
+    let (engine, cfg_jf_key) = state.request_engine_and_jf_key().await;
+    let header_tok = headers
+        .get("x-jellyfin-token")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let jf_token = cfg_jf_key.or(header_tok);
+    let res = engine
+        .delete_library_item(parsed_type, tmdb_id, jf_token.as_deref())
+        .await?;
+    let _ = engine.poll_and_broadcast(jf_token.as_deref()).await;
+    Ok(Json(res))
 }

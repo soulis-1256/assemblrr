@@ -61,6 +61,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/requests/{id}/search", post(routes::requests::retry_pending))
         .route("/v1/requests/search", post(routes::requests::retry_search))
         .route("/v1/requests/{id}", delete(routes::requests::cancel_request))
+        .route(
+            "/v1/library/{media_type}/{tmdb_id}",
+            delete(routes::requests::delete_library_item),
+        )
         .route("/v1/downloads", get(routes::requests::list_downloads))
         .route(
             "/v1/playback/{jellyfin_id}",

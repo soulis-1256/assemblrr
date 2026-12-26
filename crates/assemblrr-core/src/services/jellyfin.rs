@@ -1025,6 +1025,28 @@ impl JellyfinClient for ReqwestJellyfinClient {
             })?;
         Ok(resp.status().is_success())
     }
+
+    async fn delete_item(&self, item_id: &str, token: &str) -> CoreResult<()> {
+        let resp = self
+            .http
+            .delete(format!("{}/Items/{item_id}", self.base_url))
+            .header("Authorization", build_mediabrowser_header(Some(token)))
+            .send()
+            .await
+            .map_err(|e| CoreError::Upstream {
+                service: "jellyfin".to_string(),
+                message: e.to_string(),
+            })?;
+        if !resp.status().is_success() && resp.status().as_u16() != 404 {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(CoreError::Upstream {
+                service: "jellyfin".to_string(),
+                message: format!("delete item HTTP {status}: {}", text.chars().take(200).collect::<String>()),
+            });
+        }
+        Ok(())
+    }
 }
 
 #[derive(Deserialize)]

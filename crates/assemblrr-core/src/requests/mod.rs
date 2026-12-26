@@ -5,8 +5,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use assemblrr_protocol::{
-    CancelRequestResponse, CreateRequestPayload, CreateRequestResponse, DownloadItem,
-    DownloadsResponse, MediaType, RetrySearchPayload, RetrySearchResponse, WsEvent,
+    CancelRequestResponse, CreateRequestPayload, CreateRequestResponse, DeleteLibraryResponse,
+    DownloadItem, DownloadsResponse, MediaType, RetrySearchPayload, RetrySearchResponse, WsEvent,
 };
 use tokio::sync::Mutex;
 
@@ -359,6 +359,94 @@ impl RequestEngine {
                 "Unsupported request prefix '{kind}'"
             ))),
         }
+    }
+
+    /// Permanently deletes a downloaded movie or series from disk (via Radarr/Sonarr),
+    /// removes its Jellyfin entry, and triggers a safe library refresh.
+    pub async fn delete_library_item(
+        &self,
+        media_type: MediaType,
+        tmdb_id: u64,
+        jf_token: Option<&str>,
+    ) -> CoreResult<DeleteLibraryResponse> {
+        let mut removed_any = false;
+        let mut label: Option<String> = None;
+
+        match media_type {
+            MediaType::Movie => {
+                if let Some(radarr) = &self.radarr {
+                    let queue = radarr.get_queue().await.unwrap_or_default();
+                    for q in queue.iter().filter(|q| q.tmdb_id == Some(tmdb_id)) {
+                        let _ = radarr.delete_queue_item(q.id, true).await;
+                        removed_any = true;
+                    }
+                    if let Ok(movies) = radarr.list_movies().await {
+                        if let Some(m) = movies.into_iter().find(|m| m.tmdb_id == tmdb_id) {
+                            label = Some(m.title.clone());
+                            radarr.delete_movie(m.id, true).await?;
+                            removed_any = true;
+                        }
+                    }
+                }
+                if let Some(tok) = jf_token {
+                    if let Ok(jf_movies) = self.jellyfin.list_movies(tok).await {
+                        if let Some(found) = jf_movies.into_iter().find(|m| m.tmdb_id == Some(tmdb_id)) {
+                            label.get_or_insert(found.name);
+                            let _ = self.jellyfin.delete_item(&found.id, tok).await;
+                            removed_any = true;
+                        }
+                    }
+                    let _ = self.jellyfin.trigger_library_refresh_safe(tok).await;
+                }
+            }
+            MediaType::Tv => {
+                let tvdb = self.tmdb.tv_external_tvdb_id(tmdb_id).await.ok().flatten();
+                if let (Some(sonarr), Some(tvdb_id)) = (&self.sonarr, tvdb) {
+                    let queue = sonarr.get_queue().await.unwrap_or_default();
+                    for q in queue.iter().filter(|q| q.tvdb_id == Some(tvdb_id)) {
+                        let _ = sonarr.delete_queue_item(q.id, true).await;
+                        removed_any = true;
+                    }
+                    if let Ok(series_list) = sonarr.list_series().await {
+                        if let Some(s) = series_list.into_iter().find(|s| s.tvdb_id == tvdb_id) {
+                            label = Some(s.title.clone());
+                            sonarr.delete_series(s.id, true).await?;
+                            removed_any = true;
+                        }
+                    }
+                }
+                if let Some(tok) = jf_token {
+                    if let Ok(jf_series) = self.jellyfin.list_series(tok).await {
+                        if let Some(found) = jf_series.into_iter().find(|s| {
+                            s.tmdb_id == Some(tmdb_id) || (tvdb.is_some() && s.tvdb_id == tvdb)
+                        }) {
+                            label.get_or_insert(found.name);
+                            let _ = self.jellyfin.delete_item(&found.id, tok).await;
+                            removed_any = true;
+                        }
+                    }
+                    let _ = self.jellyfin.trigger_library_refresh_safe(tok).await;
+                }
+            }
+        }
+
+        if !removed_any {
+            return Err(CoreError::NotFound(format!(
+                "Title {tmdb_id} was not found in the library"
+            )));
+        }
+
+        let message = match label {
+            Some(title) => format!("Deleted '{title}' from library"),
+            None => "Deleted from library".to_string(),
+        };
+
+        Ok(DeleteLibraryResponse {
+            media_type,
+            tmdb_id,
+            deleted: true,
+            message,
+        })
     }
 
     pub async fn list_downloads(&self) -> CoreResult<DownloadsResponse> {
@@ -1005,5 +1093,33 @@ mod tests {
             }
         }
         assert!(saw_media_ready);
+    }
+
+    #[tokio::test]
+    async fn delete_library_item_removes_movie_and_refreshes_jellyfin() {
+        let radarr = Arc::new(MockRadarr {
+            queue: Mutex::new(vec![]),
+            deleted_queue_ids: Mutex::new(vec![]),
+            deleted_movie_ids: Mutex::new(vec![]),
+        });
+        let jf = Arc::new(MockJellyfin {
+            refresh_called: AtomicBool::new(false),
+        });
+        let engine = RequestEngine::new(
+            Arc::new(MockTmdb),
+            jf.clone(),
+            Some(radarr.clone()),
+            None,
+            None,
+            EventBus::default(),
+        );
+
+        let res = engine
+            .delete_library_item(MediaType::Movie, 438631, Some("jf-tok"))
+            .await
+            .unwrap();
+        assert!(res.deleted);
+        assert_eq!(*radarr.deleted_movie_ids.lock().await, vec![9]);
+        assert!(jf.refresh_called.load(Ordering::SeqCst));
     }
 }

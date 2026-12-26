@@ -219,6 +219,9 @@ pub trait JellyfinClient: Send + Sync {
     async fn report_playback(&self, token: &str, report: &JellyfinPlaybackReport)
         -> CoreResult<()>;
     async fn trigger_library_refresh_safe(&self, token: &str) -> CoreResult<bool>;
+    async fn delete_item(&self, _item_id: &str, _token: &str) -> CoreResult<()> {
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------------------
