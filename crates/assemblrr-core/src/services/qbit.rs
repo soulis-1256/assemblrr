@@ -12,6 +12,7 @@ use serde::Deserialize;
 use serde_json::json;
 use sha2::Sha512;
 
+use assemblrr_protocol::TransferLimits;
 use crate::config::write_private_file;
 use crate::docker::DockerRunner;
 use crate::error::{CoreError, CoreResult};
@@ -359,6 +360,14 @@ struct RawQbitTracker {
     url: String,
 }
 
+#[derive(Deserialize)]
+struct RawQbitPreferences {
+    #[serde(default)]
+    dl_limit: i64,
+    #[serde(default)]
+    up_limit: i64,
+}
+
 /// Finds tracker URLs corrupted by invisible zero-width Unicode chars
 /// (e.g. `\u{200b}` injected into tracker announce URLs) whose cleaned
 /// counterpart is not already present on the torrent.
@@ -507,6 +516,146 @@ impl QbitClient for ReqwestQbitClient {
             .form(&[("hashes", hash)])
             .send()
             .await;
+        Ok(())
+    }
+
+    async fn delete_torrents(&self, hashes: &[String], delete_files: bool) -> CoreResult<()> {
+        if hashes.is_empty() {
+            return Ok(());
+        }
+        let joined = hashes.join("|");
+        let delete_flag = if delete_files { "true" } else { "false" };
+        let url = format!("{}/api/v2/torrents/delete", self.base_url);
+        let mut resp = self
+            .http
+            .post(&url)
+            .header("Referer", &self.base_url)
+            .header("Origin", &self.base_url)
+            .form(&[("hashes", joined.as_str()), ("deleteFiles", delete_flag)])
+            .send()
+            .await
+            .map_err(|e| CoreError::Upstream {
+                service: "qbittorrent".to_string(),
+                message: e.to_string(),
+            })?;
+        if matches!(resp.status().as_u16(), 401 | 403) {
+            if let Some((u, p)) = &self.credentials {
+                if self.try_login(u, p).await {
+                    resp = self
+                        .http
+                        .post(&url)
+                        .header("Referer", &self.base_url)
+                        .header("Origin", &self.base_url)
+                        .form(&[("hashes", joined.as_str()), ("deleteFiles", delete_flag)])
+                        .send()
+                        .await
+                        .map_err(|e| CoreError::Upstream {
+                            service: "qbittorrent".to_string(),
+                            message: e.to_string(),
+                        })?;
+                }
+            }
+        }
+        if !resp.status().is_success() {
+            let st = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(CoreError::Upstream {
+                service: "qbittorrent".to_string(),
+                message: format!("torrents/delete HTTP {st}: {text}"),
+            });
+        }
+        Ok(())
+    }
+
+    async fn get_transfer_limits(&self) -> CoreResult<TransferLimits> {
+        let url = format!("{}/api/v2/app/preferences", self.base_url);
+        let mut resp = self
+            .http
+            .get(&url)
+            .header("Referer", &self.base_url)
+            .send()
+            .await
+            .map_err(|e| CoreError::Upstream {
+                service: "qbittorrent".to_string(),
+                message: e.to_string(),
+            })?;
+        if matches!(resp.status().as_u16(), 401 | 403) {
+            if let Some((u, p)) = &self.credentials {
+                if self.try_login(u, p).await {
+                    resp = self
+                        .http
+                        .get(&url)
+                        .header("Referer", &self.base_url)
+                        .send()
+                        .await
+                        .map_err(|e| CoreError::Upstream {
+                            service: "qbittorrent".to_string(),
+                            message: e.to_string(),
+                        })?;
+                }
+            }
+        }
+        if !resp.status().is_success() {
+            return Err(CoreError::Upstream {
+                service: "qbittorrent".to_string(),
+                message: format!("app/preferences HTTP {}", resp.status()),
+            });
+        }
+        let prefs: RawQbitPreferences = resp.json().await.map_err(|e| CoreError::Upstream {
+            service: "qbittorrent".to_string(),
+            message: format!("invalid app/preferences JSON: {e}"),
+        })?;
+        Ok(TransferLimits {
+            download_bytes_per_sec: prefs.dl_limit.max(0) as u64,
+            upload_bytes_per_sec: prefs.up_limit.max(0) as u64,
+        })
+    }
+
+    async fn set_transfer_limits(&self, limits: TransferLimits) -> CoreResult<()> {
+        let payload = json!({
+            "dl_limit": limits.download_bytes_per_sec,
+            "up_limit": limits.upload_bytes_per_sec,
+        });
+        let encoded = payload.to_string();
+        let url = format!("{}/api/v2/app/setPreferences", self.base_url);
+        let mut resp = self
+            .http
+            .post(&url)
+            .header("Referer", &self.base_url)
+            .header("Origin", &self.base_url)
+            .form(&[("json", encoded.as_str())])
+            .send()
+            .await
+            .map_err(|e| CoreError::Upstream {
+                service: "qbittorrent".to_string(),
+                message: e.to_string(),
+            })?;
+        if matches!(resp.status().as_u16(), 401 | 403) {
+            if let Some((u, p)) = &self.credentials {
+                if self.try_login(u, p).await {
+                    resp = self
+                        .http
+                        .post(&url)
+                        .header("Referer", &self.base_url)
+                        .header("Origin", &self.base_url)
+                        .form(&[("json", encoded.as_str())])
+                        .send()
+                        .await
+                        .map_err(|e| CoreError::Upstream {
+                            service: "qbittorrent".to_string(),
+                            message: e.to_string(),
+                        })?;
+                }
+            }
+        }
+        if !resp.status().is_success() {
+            let st = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(CoreError::Upstream {
+                service: "qbittorrent".to_string(),
+                message: format!("setPreferences HTTP {st}: {text}"),
+            });
+        }
         Ok(())
     }
 }

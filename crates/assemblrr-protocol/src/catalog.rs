@@ -215,6 +215,12 @@ pub struct DownloadItem {
     pub tmdb_id: Option<u64>,
     pub tvdb_id: Option<u64>,
     pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub year: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub poster_url: Option<String>,
     pub release_title: String,
     pub status: String,
     pub percent: f64,
@@ -227,6 +233,15 @@ pub struct DownloadItem {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct DownloadsResponse {
     pub downloads: Vec<DownloadItem>,
+}
+
+/// Global qBittorrent transfer speed limits (`0` = unlimited).
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TransferLimits {
+    #[serde(default)]
+    pub download_bytes_per_sec: u64,
+    #[serde(default)]
+    pub upload_bytes_per_sec: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -267,9 +282,15 @@ pub struct PendingRequest {
     pub request_id: String,
     pub media_type: MediaType,
     pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub year: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub poster_url: Option<String>,
     pub tmdb_id: Option<u64>,
     pub tvdb_id: Option<u64>,
     pub seasons: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub searching_seasons: Vec<u32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub episodes: Vec<EpisodeRef>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

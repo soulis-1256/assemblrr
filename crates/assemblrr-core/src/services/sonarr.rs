@@ -7,8 +7,8 @@ use serde_json::{json, Value};
 
 use crate::error::{CoreError, CoreResult};
 use crate::services::traits::{
-    ArrCommand, ArrHealthCheck, ArrQualityProfile, ArrQueueRecord, ArrRootFolder, SonarrClient,
-    SonarrEpisode, SonarrSeason, SonarrSeries,
+    extract_arr_poster_url, ArrCommand, ArrHealthCheck, ArrImage, ArrQualityProfile,
+    ArrQueueRecord, ArrRootFolder, SonarrClient, SonarrEpisode, SonarrSeason, SonarrSeries,
 };
 
 fn validate_seasons(series: &Value, requested: &[u32]) -> CoreResult<()> {
@@ -398,6 +398,16 @@ impl SonarrClient for ReqwestSonarrClient {
                 tmdb_id: r.series.as_ref().and_then(|s| s.tmdb_id).filter(|id| *id != 0),
                 tvdb_id: r.series.as_ref().map(|s| s.tvdb_id),
                 title: r.title.unwrap_or_else(|| "TV download".to_string()),
+                media_title: r
+                    .series
+                    .as_ref()
+                    .and_then(|s| s.title.clone())
+                    .filter(|t| !t.trim().is_empty()),
+                year: r.series.as_ref().and_then(|s| s.year).filter(|&y| y > 0),
+                poster_url: r
+                    .series
+                    .as_ref()
+                    .and_then(|s| extract_arr_poster_url(&s.images)),
                 status: r.status.unwrap_or_else(|| "queued".to_string()),
                 tracked_download_state: r.tracked_download_state,
                 size: r.size.unwrap_or(0.0),
@@ -625,6 +635,40 @@ impl SonarrClient for ReqwestSonarrClient {
         Ok(())
     }
 
+    async fn delete_queue_items_bulk(
+        &self,
+        queue_ids: &[u64],
+        remove_from_client: bool,
+        blocklist: bool,
+    ) -> CoreResult<()> {
+        if queue_ids.is_empty() {
+            return Ok(());
+        }
+        let resp = self
+            .http
+            .delete(format!(
+                "{}/api/v3/queue/bulk?removeFromClient={remove_from_client}&blocklist={blocklist}",
+                self.base_url
+            ))
+            .header("X-Api-Key", self.key()?)
+            .json(&json!({ "ids": queue_ids }))
+            .send()
+            .await
+            .map_err(|e| CoreError::Upstream {
+                service: "sonarr".to_string(),
+                message: e.to_string(),
+            })?;
+        if !resp.status().is_success() && resp.status().as_u16() != 404 {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(CoreError::Upstream {
+                service: "sonarr".to_string(),
+                message: format!("bulk delete queue HTTP {status}: {text}"),
+            });
+        }
+        Ok(())
+    }
+
     async fn unmonitor_seasons(&self, series_id: u64, seasons: &[u32]) -> CoreResult<()> {
         let path = format!("/api/v3/series/{series_id}");
         let mut raw: Value = self.get_json(&path).await?;
@@ -732,6 +776,7 @@ impl SonarrClient for ReqwestSonarrClient {
                     .collect();
                 let season_number = c.body["seasonNumber"].as_u64().map(|n| n as u32);
                 ArrCommand {
+                    id: c.id.unwrap_or(0),
                     target_ids,
                     episode_ids,
                     season_number,
@@ -740,6 +785,31 @@ impl SonarrClient for ReqwestSonarrClient {
                 }
             })
             .collect())
+    }
+
+    async fn cancel_command(&self, command_id: u64) -> CoreResult<()> {
+        if command_id == 0 {
+            return Ok(());
+        }
+        let resp = self
+            .http
+            .delete(format!("{}/api/v3/command/{command_id}", self.base_url))
+            .header("X-Api-Key", self.key()?)
+            .send()
+            .await
+            .map_err(|e| CoreError::Upstream {
+                service: "sonarr".to_string(),
+                message: e.to_string(),
+            })?;
+        if !resp.status().is_success() && !matches!(resp.status().as_u16(), 400 | 404) {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(CoreError::Upstream {
+                service: "sonarr".to_string(),
+                message: format!("cancel command HTTP {status}: {text}"),
+            });
+        }
+        Ok(())
     }
 
     async fn trigger_series_search(&self, series_id: u64) -> CoreResult<()> {
@@ -792,6 +862,78 @@ impl SonarrClient for ReqwestSonarrClient {
         let raw: RawCommand = self.get_json(&format!("/api/v3/command/{command_id}")).await?;
         Ok(raw.status)
     }
+
+    async fn has_recent_grab(
+        &self,
+        series_id: u64,
+        season_number: u32,
+        since_unix: i64,
+    ) -> CoreResult<bool> {
+        let rows: Vec<RawHistoryRecord> = self
+            .get_json(&format!(
+                "/api/v3/history/series?seriesId={series_id}&seasonNumber={season_number}&eventType=1"
+            ))
+            .await?;
+        Ok(rows.iter().any(|r| {
+            r.event_type
+                .as_deref()
+                .is_some_and(|et| et.eq_ignore_ascii_case("grabbed"))
+                && r.date
+                    .as_deref()
+                    .and_then(crate::requests::parse_rfc3339_unix_secs)
+                    .is_some_and(|ts| ts >= since_unix)
+        }))
+    }
+
+    async fn recent_grab_download_ids(
+        &self,
+        series_id: u64,
+        season_number: Option<u32>,
+        since_unix: i64,
+    ) -> CoreResult<Vec<String>> {
+        let path = match season_number {
+            Some(sn) => format!(
+                "/api/v3/history/series?seriesId={series_id}&seasonNumber={sn}&eventType=1"
+            ),
+            None => format!("/api/v3/history/series?seriesId={series_id}&eventType=1"),
+        };
+        let rows: Vec<RawHistoryRecord> = self.get_json(&path).await?;
+        let mut out = Vec::new();
+        for r in rows {
+            if !r
+                .event_type
+                .as_deref()
+                .is_some_and(|et| et.eq_ignore_ascii_case("grabbed"))
+            {
+                continue;
+            }
+            if !r
+                .date
+                .as_deref()
+                .and_then(crate::requests::parse_rfc3339_unix_secs)
+                .is_some_and(|ts| ts >= since_unix)
+            {
+                continue;
+            }
+            if let Some(dl_id) = r.download_id.as_deref().map(str::trim) {
+                if !dl_id.is_empty() {
+                    let lower = dl_id.to_ascii_lowercase();
+                    if !out.contains(&lower) {
+                        out.push(lower);
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawHistoryRecord {
+    date: Option<String>,
+    event_type: Option<String>,
+    download_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -834,6 +976,9 @@ struct RawSeries {
     id: u64,
     tvdb_id: u64,
     title: String,
+    year: Option<u16>,
+    #[serde(default)]
+    images: Vec<ArrImage>,
     #[serde(default)]
     monitored: bool,
     #[serde(default)]
@@ -847,6 +992,8 @@ impl From<RawSeries> for SonarrSeries {
             tmdb_id: raw.tmdb_id.filter(|id| *id != 0),
             tvdb_id: raw.tvdb_id,
             title: raw.title,
+            year: raw.year.filter(|&y| y > 0),
+            poster_url: extract_arr_poster_url(&raw.images),
             monitored: raw.monitored,
             seasons: raw
                 .seasons
@@ -883,6 +1030,10 @@ struct RawQueuePage {
 struct RawQueueSeries {
     tmdb_id: Option<u64>,
     tvdb_id: u64,
+    title: Option<String>,
+    year: Option<u16>,
+    #[serde(default)]
+    images: Vec<ArrImage>,
 }
 
 #[derive(Deserialize)]
@@ -910,6 +1061,7 @@ struct RawHealth {
 
 #[derive(Deserialize)]
 struct RawCommand {
+    id: Option<u64>,
     #[serde(default)]
     body: Value,
     name: Option<String>,

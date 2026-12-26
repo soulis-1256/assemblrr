@@ -197,25 +197,26 @@ impl Checks {
         }
     }
 
-    fn episode_searching(&self, series_id: u64, ep: &SonarrEpisode, aired: bool) -> bool {
+    fn season_searching(&self, series_id: u64, season_number: u32) -> bool {
         self.commands.iter().any(|c| {
-            if c.name == "EpisodeSearch" {
-                return c.episode_ids.contains(&ep.id);
-            }
             if !c.target_ids.contains(&series_id) {
                 return false;
             }
             match c.name.as_str() {
                 "SeasonSearch" => {
-                    aired
-                        && (c.season_number.is_none()
-                            || c.season_number == Some(ep.season_number))
+                    c.season_number.is_none() || c.season_number == Some(season_number)
                 }
-                "SeriesSearch" | "MissingEpisodeSearch" | "RefreshSeries" => aired,
-                name if name.ends_with("Search") => aired,
+                "SeriesSearch" | "MissingEpisodeSearch" | "RefreshSeries" => true,
+                name if name.ends_with("Search") && name != "EpisodeSearch" => true,
                 _ => false,
             }
         })
+    }
+
+    fn episode_searching(&self, ep: &SonarrEpisode) -> bool {
+        self.commands
+            .iter()
+            .any(|c| c.name == "EpisodeSearch" && c.episode_ids.contains(&ep.id))
     }
 
     fn pending_episode(
@@ -226,13 +227,17 @@ impl Checks {
         now: i64,
     ) -> PendingEpisode {
         let aired = episode_has_aired(ep, now);
-        let searching = self.episode_searching(series_id, ep, aired);
+        let ep_searching = self.episode_searching(ep);
+        let in_season_search =
+            aired && !ep_searching && self.season_searching(series_id, ep.season_number);
         let (state, summary) = if self.indexers == 0 {
             ("blocked", "No TV indexers configured.")
         } else if self.clients == 0 {
             ("blocked", "No download client configured.")
-        } else if searching {
+        } else if ep_searching {
             ("searching", "Searching for a matching release...")
+        } else if in_season_search {
+            ("season_searching", "Included in season search.")
         } else if !aired {
             ("unreleased", "Waiting for release.")
         } else {
@@ -252,7 +257,7 @@ impl Checks {
             air_date,
             state: state.into(),
             summary: summary.into(),
-            searching,
+            searching: ep_searching,
             can_retry_search: state == "no_releases",
         }
     }
@@ -288,7 +293,10 @@ impl RequestEngine {
                 tmdb_id: Some(m.tmdb_id),
                 tvdb_id: None,
                 title: m.title,
+                year: m.year,
+                poster_url: m.poster_url,
                 seasons: vec![],
+                searching_seasons: vec![],
                 episodes: vec![],
                 episode_statuses: vec![],
                 diagnostics: checks.diagnostics(
@@ -373,6 +381,31 @@ impl RequestEngine {
                             .all(|season| season.episode_count == 0)
                 };
 
+                let searching_seasons: Vec<u32> = if checks.indexers == 0 || checks.clients == 0 {
+                    vec![]
+                } else {
+                    let mut candidate_seasons: Vec<u32> = seasons.clone();
+                    for ep in &episode_statuses {
+                        if ep.state == "season_searching"
+                            && !candidate_seasons.contains(&ep.season_number)
+                        {
+                            candidate_seasons.push(ep.season_number);
+                        }
+                    }
+                    candidate_seasons.sort_unstable();
+                    candidate_seasons.dedup();
+                    candidate_seasons
+                        .into_iter()
+                        .filter(|&sn| {
+                            checks.season_searching(s.id, sn)
+                                && (episode_statuses.is_empty()
+                                    || episode_statuses.iter().any(|ep| {
+                                        ep.season_number == sn && ep.state == "season_searching"
+                                    }))
+                        })
+                        .collect()
+                };
+
                 let mut diagnostics =
                     checks.diagnostics(MediaType::Tv, s.id, &tracked_ep_ids, upcoming);
                 if seasons.is_empty() && ep_refs.is_empty() {
@@ -380,7 +413,7 @@ impl RequestEngine {
                     diagnostics.can_retry_search = false;
                     diagnostics.summary = "Sonarr is tracking this series without any seasons. Check the season numbering in Sonarr.".into();
                 } else if diagnostics.state != "blocked" && !episode_statuses.is_empty() {
-                    let searching_count = episode_statuses
+                    let ep_searching_count = episode_statuses
                         .iter()
                         .filter(|e| e.state == "searching")
                         .count();
@@ -393,22 +426,34 @@ impl RequestEngine {
                         .filter(|e| e.state == "unreleased")
                         .count();
 
-                    if searching_count > 0 {
+                    if !searching_seasons.is_empty() || ep_searching_count > 0 {
                         diagnostics.state = "searching".into();
                         diagnostics.searching = true;
                         diagnostics.can_retry_search = false;
-                        if no_releases_count > 0 || unreleased_count > 0 {
-                            let mut parts = vec![format!("Searching {searching_count}")];
-                            if no_releases_count > 0 {
-                                parts.push(format!("{no_releases_count} no match yet"));
-                            }
-                            if unreleased_count > 0 {
-                                parts.push(format!("{unreleased_count} waiting for release"));
-                            }
-                            diagnostics.summary = parts.join(" · ");
-                        } else {
-                            diagnostics.summary = "Searching for a matching release.".into();
+                        let mut parts = Vec::new();
+                        if searching_seasons.len() == 1 {
+                            parts.push(format!("Searching Season {} pack…", searching_seasons[0]));
+                        } else if searching_seasons.len() > 1 {
+                            let list = searching_seasons
+                                .iter()
+                                .map(ToString::to_string)
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            parts.push(format!("Searching Seasons {list}…"));
                         }
+                        if ep_searching_count > 0 {
+                            parts.push(format!(
+                                "Searching {ep_searching_count} episode{}",
+                                if ep_searching_count == 1 { "" } else { "s" }
+                            ));
+                        }
+                        if no_releases_count > 0 {
+                            parts.push(format!("{no_releases_count} no match yet"));
+                        }
+                        if unreleased_count > 0 {
+                            parts.push(format!("{unreleased_count} waiting for release"));
+                        }
+                        diagnostics.summary = parts.join(" · ");
                     } else if no_releases_count > 0 && unreleased_count > 0 {
                         diagnostics.state = "no_releases".into();
                         diagnostics.searching = false;
@@ -439,7 +484,10 @@ impl RequestEngine {
                     tmdb_id: s.tmdb_id,
                     tvdb_id: Some(s.tvdb_id),
                     title: s.title,
+                    year: s.year,
+                    poster_url: s.poster_url,
                     seasons,
+                    searching_seasons,
                     episodes: ep_refs,
                     episode_statuses,
                     diagnostics,
@@ -540,6 +588,100 @@ impl RequestEngine {
                     }
                 }
             }
+            "pending-tv-season" => {
+                let (tvdb_str, season_str) = rest.split_once(':').ok_or_else(stale)?;
+                let tvdb_id = tvdb_str.parse::<u64>().map_err(|_| stale())?;
+                let season_number = season_str.parse::<u32>().map_err(|_| stale())?;
+                let client = self.sonarr.as_ref().ok_or_else(stale)?;
+                let info = missing_series(client.as_ref())
+                    .await?
+                    .into_iter()
+                    .find(|i| i.series.tvdb_id == tvdb_id)
+                    .ok_or_else(stale)?;
+                let season_eps: Vec<u64> = info
+                    .all_episodes
+                    .iter()
+                    .filter(|e| {
+                        e.season_number == season_number
+                            && e.monitored
+                            && !e.has_file
+                            && !info.queued_ep_ids.contains(&e.id)
+                    })
+                    .map(|e| e.id)
+                    .collect();
+                if !info.seasons.contains(&season_number) && season_eps.is_empty() {
+                    return Err(stale());
+                }
+                match action {
+                    Action::Retry => {
+                        self.smart_search_series(client, info.series.id, Some(&[season_number]))
+                            .await
+                    }
+                    Action::Cancel => {
+                        let season_all_ep_ids: HashSet<u64> = info
+                            .all_episodes
+                            .iter()
+                            .filter(|e| e.season_number == season_number)
+                            .map(|e| e.id)
+                            .collect();
+                        for cmd in client.active_commands().await.unwrap_or_default() {
+                            if !cmd.name.ends_with("Search") {
+                                continue;
+                            }
+                            let targets_season = (cmd.target_ids.contains(&info.series.id)
+                                && cmd.season_number == Some(season_number))
+                                || cmd
+                                    .episode_ids
+                                    .iter()
+                                    .any(|eid| season_all_ep_ids.contains(eid));
+                            if targets_season {
+                                let _ = client.cancel_command(cmd.id).await;
+                            }
+                        }
+                        let queue = client.get_queue().await.unwrap_or_default();
+                        let season_queue_ids: Vec<u64> = queue
+                            .iter()
+                            .filter(|q| {
+                                (q.series_id == Some(info.series.id)
+                                    || q.tvdb_id == Some(info.series.tvdb_id))
+                                    && q.episode_id
+                                        .is_some_and(|eid| season_all_ep_ids.contains(&eid))
+                            })
+                            .map(|q| q.id)
+                            .collect();
+                        if !season_queue_ids.is_empty() {
+                            client
+                                .delete_queue_items_bulk(&season_queue_ids, true, false)
+                                .await?;
+                        }
+                        if !season_eps.is_empty() {
+                            client.set_episodes_monitored(&season_eps, false).await?;
+                        }
+                        if info.seasons.contains(&season_number) {
+                            client
+                                .unmonitor_seasons(info.series.id, &[season_number])
+                                .await?;
+                        }
+                        let other_monitored_missing = info.all_episodes.iter().any(|e| {
+                            e.season_number > 0
+                                && e.season_number != season_number
+                                && e.monitored
+                                && !e.has_file
+                                && !info.queued_ep_ids.contains(&e.id)
+                        });
+                        let other_active_transfers = info
+                            .queued_ep_ids
+                            .iter()
+                            .any(|eid| !season_all_ep_ids.contains(eid));
+                        if other_monitored_missing || other_active_transfers {
+                            client.set_series_monitored(info.series.id, true).await?;
+                        } else {
+                            client.set_series_monitored(info.series.id, false).await?;
+                        }
+                        Ok(())
+                    }
+                }
+            }
             "pending-tv-ep" => {
                 let (tvdb_str, ep_str) = rest.split_once(':').ok_or_else(stale)?;
                 let tvdb_id = tvdb_str.parse::<u64>().map_err(|_| stale())?;
@@ -619,6 +761,8 @@ mod tests {
             id: 1,
             tvdb_id: 2,
             title: "News".into(),
+            year: None,
+            poster_url: None,
             monitored: true,
             seasons: vec![crate::services::SonarrSeason {
                 season_number: 2026,
@@ -643,6 +787,8 @@ mod tests {
             id: 9,
             tvdb_id: 433637,
             title: "Harry Potter".into(),
+            year: Some(2026),
+            poster_url: None,
             monitored: true,
             seasons: vec![crate::services::SonarrSeason {
                 season_number: 1,
@@ -693,6 +839,7 @@ mod tests {
             clients: 1,
             health: vec![],
             commands: vec![ArrCommand {
+                id: 1,
                 name: "MoviesSearch".into(),
                 status: "started".into(),
                 target_ids: vec![7],
@@ -704,6 +851,7 @@ mod tests {
         assert!(searching.searching);
         assert!(!searching.can_retry_search);
         checks.commands = vec![ArrCommand {
+            id: 2,
             name: "RefreshMovie".into(),
             status: "started".into(),
             target_ids: vec![7],
@@ -727,6 +875,7 @@ mod tests {
         // EpisodeSearch matches via episode_ids without leaking to unrelated series
         checks.indexers = 1;
         checks.commands = vec![ArrCommand {
+            id: 3,
             name: "EpisodeSearch".into(),
             status: "started".into(),
             target_ids: vec![],
@@ -779,6 +928,24 @@ mod tests {
         assert_eq!(st2.state, "no_releases");
         assert!(!st2.searching);
         assert!(st2.can_retry_search);
+
+        // SeasonSearch marks episodes as `season_searching` (not individual episode spinners)
+        checks.commands = vec![ArrCommand {
+            id: 4,
+            name: "SeasonSearch".into(),
+            status: "started".into(),
+            target_ids: vec![7],
+            episode_ids: vec![],
+            season_number: Some(1),
+        }];
+        assert!(checks.season_searching(7, 1));
+        assert!(!checks.season_searching(7, 2));
+        let season_ep = checks.pending_episode(433637, 7, &aired_ep, now);
+        assert_eq!(season_ep.state, "season_searching");
+        assert!(!season_ep.searching);
+        assert!(!season_ep.can_retry_search);
+        let future_season_ep = checks.pending_episode(433637, 7, &future_ep, now);
+        assert_eq!(future_season_ep.state, "unreleased");
 
         let st3 = checks.pending_episode(433637, 7, &future_ep, now);
         assert_eq!(st3.state, "unreleased");

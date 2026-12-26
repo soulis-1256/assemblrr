@@ -1,4 +1,4 @@
-use assemblrr_protocol::{MediaSegment, MediaType, PlaybackEventState};
+use assemblrr_protocol::{MediaSegment, MediaType, PlaybackEventState, TransferLimits};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -241,11 +241,38 @@ pub struct ArrQualityProfile {
     pub name: String,
 }
 
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ArrImage {
+    pub cover_type: Option<String>,
+    pub remote_url: Option<String>,
+}
+
+pub fn extract_arr_poster_url(images: &[ArrImage]) -> Option<String> {
+    images.iter().find_map(|img| {
+        let cover = img.cover_type.as_deref()?;
+        if !cover.eq_ignore_ascii_case("poster") {
+            return None;
+        }
+        let url = img.remote_url.as_deref()?.trim();
+        if url.is_empty() {
+            return None;
+        }
+        if let Some(rest) = url.strip_prefix("https://image.tmdb.org/t/p/original/") {
+            Some(format!("https://image.tmdb.org/t/p/w500/{rest}"))
+        } else {
+            Some(url.to_string())
+        }
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RadarrMovie {
     pub id: u64,
     pub tmdb_id: u64,
     pub title: String,
+    pub year: Option<u16>,
+    pub poster_url: Option<String>,
     pub monitored: bool,
     pub has_file: bool,
     pub status: String,
@@ -260,6 +287,7 @@ pub struct ArrHealthCheck {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArrCommand {
+    pub id: u64,
     /// Local movie or series IDs explicitly targeted by the command.
     pub target_ids: Vec<u64>,
     /// Local Sonarr episode IDs explicitly targeted by an `EpisodeSearch` command.
@@ -280,6 +308,9 @@ pub struct ArrQueueRecord {
     pub tmdb_id: Option<u64>,
     pub tvdb_id: Option<u64>,
     pub title: String,
+    pub media_title: Option<String>,
+    pub year: Option<u16>,
+    pub poster_url: Option<String>,
     pub status: String,
     pub tracked_download_state: Option<String>,
     pub size: f64,
@@ -311,6 +342,15 @@ pub trait QbitClient: Send + Sync {
     async fn add_trackers_and_reannounce(&self, _hash: &str, _urls: &[String]) -> CoreResult<()> {
         Ok(())
     }
+    async fn delete_torrents(&self, _hashes: &[String], _delete_files: bool) -> CoreResult<()> {
+        Ok(())
+    }
+    async fn get_transfer_limits(&self) -> CoreResult<TransferLimits> {
+        Ok(TransferLimits::default())
+    }
+    async fn set_transfer_limits(&self, _limits: TransferLimits) -> CoreResult<()> {
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -339,6 +379,8 @@ pub struct SonarrSeries {
     pub id: u64,
     pub tvdb_id: u64,
     pub title: String,
+    pub year: Option<u16>,
+    pub poster_url: Option<String>,
     pub monitored: bool,
     pub seasons: Vec<SonarrSeason>,
 }
@@ -368,6 +410,18 @@ pub trait RadarrClient: Send + Sync {
     ) -> CoreResult<()> {
         self.delete_queue_item(queue_id, remove_from_client).await
     }
+    async fn delete_queue_items_bulk(
+        &self,
+        queue_ids: &[u64],
+        remove_from_client: bool,
+        blocklist: bool,
+    ) -> CoreResult<()> {
+        for &id in queue_ids {
+            self.delete_queue_item_with_options(id, remove_from_client, blocklist)
+                .await?;
+        }
+        Ok(())
+    }
     async fn delete_movie(&self, movie_id: u64, delete_files: bool) -> CoreResult<()>;
     async fn check_health(&self) -> CoreResult<()>;
     async fn get_health(&self) -> CoreResult<Vec<ArrHealthCheck>> {
@@ -381,6 +435,9 @@ pub trait RadarrClient: Send + Sync {
     }
     async fn active_commands(&self) -> CoreResult<Vec<ArrCommand>> {
         Ok(vec![])
+    }
+    async fn cancel_command(&self, _command_id: u64) -> CoreResult<()> {
+        Ok(())
     }
     async fn trigger_movie_search(&self, _movie_id: u64) -> CoreResult<()> {
         Ok(())
@@ -431,6 +488,18 @@ pub trait SonarrClient: Send + Sync {
     ) -> CoreResult<()> {
         self.delete_queue_item(queue_id, remove_from_client).await
     }
+    async fn delete_queue_items_bulk(
+        &self,
+        queue_ids: &[u64],
+        remove_from_client: bool,
+        blocklist: bool,
+    ) -> CoreResult<()> {
+        for &id in queue_ids {
+            self.delete_queue_item_with_options(id, remove_from_client, blocklist)
+                .await?;
+        }
+        Ok(())
+    }
     async fn unmonitor_seasons(&self, series_id: u64, seasons: &[u32]) -> CoreResult<()>;
     async fn delete_series(&self, series_id: u64, delete_files: bool) -> CoreResult<()>;
     async fn check_health(&self) -> CoreResult<()>;
@@ -445,6 +514,9 @@ pub trait SonarrClient: Send + Sync {
     }
     async fn active_commands(&self) -> CoreResult<Vec<ArrCommand>> {
         Ok(vec![])
+    }
+    async fn cancel_command(&self, _command_id: u64) -> CoreResult<()> {
+        Ok(())
     }
     async fn trigger_series_search(&self, _series_id: u64) -> CoreResult<()> {
         Ok(())
@@ -461,6 +533,22 @@ pub trait SonarrClient: Send + Sync {
     }
     async fn command_status(&self, _command_id: u64) -> CoreResult<Option<String>> {
         Ok(None)
+    }
+    async fn has_recent_grab(
+        &self,
+        _series_id: u64,
+        _season_number: u32,
+        _since_unix: i64,
+    ) -> CoreResult<bool> {
+        Ok(false)
+    }
+    async fn recent_grab_download_ids(
+        &self,
+        _series_id: u64,
+        _season_number: Option<u32>,
+        _since_unix: i64,
+    ) -> CoreResult<Vec<String>> {
+        Ok(vec![])
     }
 }
 

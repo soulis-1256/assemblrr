@@ -7,8 +7,8 @@ use serde_json::{json, Value};
 
 use crate::error::{CoreError, CoreResult};
 use crate::services::traits::{
-    AddMovieRequest, ArrCommand, ArrHealthCheck, ArrQualityProfile, ArrQueueRecord, ArrRootFolder,
-    RadarrClient, RadarrMovie,
+    extract_arr_poster_url, AddMovieRequest, ArrCommand, ArrHealthCheck, ArrImage,
+    ArrQualityProfile, ArrQueueRecord, ArrRootFolder, RadarrClient, RadarrMovie,
 };
 
 pub struct ReqwestRadarrClient {
@@ -355,6 +355,8 @@ impl RadarrClient for ReqwestRadarrClient {
                 id: m.id,
                 tmdb_id: m.tmdb_id,
                 title: m.title,
+                year: m.year.filter(|&y| y > 0),
+                poster_url: extract_arr_poster_url(&m.images),
                 monitored: m.monitored,
                 has_file: m.has_file,
                 status: m.status.unwrap_or_else(|| "released".to_string()),
@@ -390,6 +392,16 @@ impl RadarrClient for ReqwestRadarrClient {
                 tmdb_id: r.movie.as_ref().map(|m| m.tmdb_id),
                 tvdb_id: None,
                 title: r.title.unwrap_or_else(|| "Movie download".to_string()),
+                media_title: r
+                    .movie
+                    .as_ref()
+                    .and_then(|m| m.title.clone())
+                    .filter(|t| !t.trim().is_empty()),
+                year: r.movie.as_ref().and_then(|m| m.year).filter(|&y| y > 0),
+                poster_url: r
+                    .movie
+                    .as_ref()
+                    .and_then(|m| extract_arr_poster_url(&m.images)),
                 status: r.status.unwrap_or_else(|| "queued".to_string()),
                 tracked_download_state: r.tracked_download_state,
                 size: r.size.unwrap_or(0.0),
@@ -447,6 +459,8 @@ impl RadarrClient for ReqwestRadarrClient {
             id: m.id,
             tmdb_id: m.tmdb_id,
             title: m.title,
+            year: m.year.filter(|&y| y > 0),
+            poster_url: extract_arr_poster_url(&m.images),
             monitored: m.monitored,
             has_file: m.has_file,
             status: m.status.unwrap_or_else(|| "released".to_string()),
@@ -484,6 +498,40 @@ impl RadarrClient for ReqwestRadarrClient {
             return Err(CoreError::Upstream {
                 service: "radarr".to_string(),
                 message: format!("delete queue HTTP {status}: {text}"),
+            });
+        }
+        Ok(())
+    }
+
+    async fn delete_queue_items_bulk(
+        &self,
+        queue_ids: &[u64],
+        remove_from_client: bool,
+        blocklist: bool,
+    ) -> CoreResult<()> {
+        if queue_ids.is_empty() {
+            return Ok(());
+        }
+        let resp = self
+            .http
+            .delete(format!(
+                "{}/api/v3/queue/bulk?removeFromClient={remove_from_client}&blocklist={blocklist}",
+                self.base_url
+            ))
+            .header("X-Api-Key", self.key()?)
+            .json(&json!({ "ids": queue_ids }))
+            .send()
+            .await
+            .map_err(|e| CoreError::Upstream {
+                service: "radarr".to_string(),
+                message: e.to_string(),
+            })?;
+        if !resp.status().is_success() && resp.status().as_u16() != 404 {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(CoreError::Upstream {
+                service: "radarr".to_string(),
+                message: format!("bulk delete queue HTTP {status}: {text}"),
             });
         }
         Ok(())
@@ -572,6 +620,7 @@ impl RadarrClient for ReqwestRadarrClient {
                     }
                 }
                 ArrCommand {
+                    id: c.id.unwrap_or(0),
                     target_ids,
                     episode_ids: vec![],
                     season_number: None,
@@ -580,6 +629,31 @@ impl RadarrClient for ReqwestRadarrClient {
                 }
             })
             .collect())
+    }
+
+    async fn cancel_command(&self, command_id: u64) -> CoreResult<()> {
+        if command_id == 0 {
+            return Ok(());
+        }
+        let resp = self
+            .http
+            .delete(format!("{}/api/v3/command/{command_id}", self.base_url))
+            .header("X-Api-Key", self.key()?)
+            .send()
+            .await
+            .map_err(|e| CoreError::Upstream {
+                service: "radarr".to_string(),
+                message: e.to_string(),
+            })?;
+        if !resp.status().is_success() && !matches!(resp.status().as_u16(), 400 | 404) {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(CoreError::Upstream {
+                service: "radarr".to_string(),
+                message: format!("cancel command HTTP {status}: {text}"),
+            });
+        }
+        Ok(())
     }
 
     async fn trigger_movie_search(&self, movie_id: u64) -> CoreResult<()> {
@@ -601,6 +675,9 @@ struct RawMovie {
     id: u64,
     tmdb_id: u64,
     title: String,
+    year: Option<u16>,
+    #[serde(default)]
+    images: Vec<ArrImage>,
     #[serde(default)]
     monitored: bool,
     #[serde(default)]
@@ -621,6 +698,10 @@ struct RawQueuePage {
 #[serde(rename_all = "camelCase")]
 struct RawQueueMovie {
     tmdb_id: u64,
+    title: Option<String>,
+    year: Option<u16>,
+    #[serde(default)]
+    images: Vec<ArrImage>,
 }
 
 #[derive(Deserialize)]
@@ -647,6 +728,7 @@ struct RawHealth {
 
 #[derive(Deserialize)]
 struct RawCommand {
+    id: Option<u64>,
     #[serde(default)]
     body: Value,
     name: Option<String>,

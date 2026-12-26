@@ -4,6 +4,7 @@ use std::time::Duration;
 use assemblrr_protocol::{
     CancelRequestResponse, CreateRequestPayload, CreateRequestResponse, DeleteLibraryResponse,
     DownloadsResponse, MediaType, PendingRequestsResponse, RetrySearchPayload, RetrySearchResponse,
+    TransferLimits,
 };
 use axum::extract::{Path, State};
 use axum::http::HeaderMap;
@@ -61,6 +62,23 @@ pub async fn list_downloads(
 ) -> Result<Json<DownloadsResponse>, DaemonApiError> {
     let (engine, _) = state.request_engine_and_jf_key().await;
     let res = engine.list_downloads().await?;
+    Ok(Json(res))
+}
+
+pub async fn get_transfer_limits(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<TransferLimits>, DaemonApiError> {
+    let (engine, _) = state.request_engine_and_jf_key().await;
+    let res = engine.get_transfer_limits().await?;
+    Ok(Json(res))
+}
+
+pub async fn set_transfer_limits(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<TransferLimits>,
+) -> Result<Json<TransferLimits>, DaemonApiError> {
+    let (engine, _) = state.request_engine_and_jf_key().await;
+    let res = engine.set_transfer_limits(payload).await?;
     Ok(Json(res))
 }
 

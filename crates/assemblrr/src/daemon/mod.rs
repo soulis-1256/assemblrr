@@ -67,6 +67,11 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/v1/downloads", get(routes::requests::list_downloads))
         .route(
+            "/v1/downloads/limits",
+            get(routes::requests::get_transfer_limits)
+                .put(routes::requests::set_transfer_limits),
+        )
+        .route(
             "/v1/playback/{jellyfin_id}",
             get(routes::playback::get_playback_info),
         )
