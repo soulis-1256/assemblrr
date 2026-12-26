@@ -32,16 +32,34 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Run the user-level HTTP + WebSocket daemon on 127.0.0.1
-    Daemon,
-    /// Show container health status from the running daemon
+    /// Run or manage the user-level HTTP + WebSocket daemon on 127.0.0.1
+    Daemon {
+        #[command(subcommand)]
+        action: Option<DaemonCommand>,
+    },
+    /// Show Docker Compose stack container health status
     Status,
     /// Start the Docker Compose stack via the daemon
     Start,
-    /// Stop the Docker Compose stack via the daemon
+    /// Stop the Docker Compose stack via the daemon (leaves daemon running)
+    #[command(visible_alias = "down")]
     Stop,
     /// Restart the Docker Compose stack via the daemon
     Restart,
+}
+
+#[derive(Debug, Subcommand)]
+enum DaemonCommand {
+    /// Run the daemon in the foreground (default when no subcommand is given)
+    Run,
+    /// Gracefully stop the running daemon
+    Stop,
+    /// Check daemon reachability and token authentication without waking Docker
+    Status,
+    /// Install and enable the user-level background daemon service
+    Install,
+    /// Stop and remove the user-level background daemon service
+    Uninstall,
 }
 
 #[tokio::main]
@@ -57,7 +75,13 @@ async fn main() {
     let state_dir = cli.state_dir.unwrap_or_else(Config::default_state_dir);
 
     let result = match cli.command {
-        Commands::Daemon => daemon::run_daemon(cli.port, config_path, state_dir).await,
+        Commands::Daemon { action } => match action.unwrap_or(DaemonCommand::Run) {
+            DaemonCommand::Run => daemon::run_daemon(cli.port, config_path, state_dir).await,
+            DaemonCommand::Stop => cli::cmd_daemon_stop(cli.port, &state_dir).await,
+            DaemonCommand::Status => cli::cmd_daemon_status(cli.port, &state_dir).await,
+            DaemonCommand::Install => cli::cmd_daemon_install().await,
+            DaemonCommand::Uninstall => cli::cmd_daemon_uninstall(cli.port, &state_dir).await,
+        },
         Commands::Status => cli::cmd_status(cli.port, &state_dir).await,
         Commands::Start => cli::cmd_stack_action(cli.port, &state_dir, "start").await,
         Commands::Stop => cli::cmd_stack_action(cli.port, &state_dir, "stop").await,

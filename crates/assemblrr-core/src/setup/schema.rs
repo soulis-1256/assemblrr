@@ -18,6 +18,15 @@ pub fn build_setup_schema(
     existing: Option<&Config>,
     cli_mode: bool,
 ) -> SetupSchemaResponse {
+    build_setup_schema_for_os(preflight, existing, cli_mode, cfg!(windows))
+}
+
+pub fn build_setup_schema_for_os(
+    preflight: PreflightReport,
+    existing: Option<&Config>,
+    cli_mode: bool,
+    is_windows: bool,
+) -> SetupSchemaResponse {
     let installed = existing.map(|c| c.installed).unwrap_or(false);
     let has_saved_password = existing
         .and_then(|c| read_trimmed_file(&c.secrets_dir().join("auth_password.txt")))
@@ -48,9 +57,12 @@ pub fn build_setup_schema(
     let default_source = existing
         .map(|c| c.media.quality_source.clone())
         .unwrap_or_else(|| "bluray".to_string());
-    let default_gpu = existing
+    let mut default_gpu = existing
         .map(|c| c.media.gpu_transcoding.clone())
         .unwrap_or_else(|| preflight.detected_gpu.clone());
+    if is_windows && matches!(default_gpu.as_str(), "amd" | "intel") {
+        default_gpu = "none".to_string();
+    }
     let default_tz = existing
         .map(|c| c.account.timezone.clone())
         .unwrap_or_else(|| preflight.timezone.clone());
@@ -250,28 +262,43 @@ pub fn build_setup_schema(
                     secret: false,
                     visibility: FieldVisibility::Express,
                     default_value: Some(json!(default_gpu)),
-                    options: vec![
-                        SelectOption {
-                            value: "amd".to_string(),
-                            label: "AMD (VA-API)".to_string(),
-                            description: Some("/dev/dri passthrough".to_string()),
-                        },
-                        SelectOption {
-                            value: "intel".to_string(),
-                            label: "Intel (Quick Sync / VA-API)".to_string(),
-                            description: Some("/dev/dri passthrough".to_string()),
-                        },
-                        SelectOption {
-                            value: "nvidia".to_string(),
-                            label: "NVIDIA (NVENC)".to_string(),
-                            description: Some("NVIDIA Container Toolkit".to_string()),
-                        },
-                        SelectOption {
-                            value: "none".to_string(),
-                            label: "CPU Only".to_string(),
-                            description: Some("No GPU passthrough".to_string()),
-                        },
-                    ],
+                    options: if is_windows {
+                        vec![
+                            SelectOption {
+                                value: "nvidia".to_string(),
+                                label: "NVIDIA (NVENC)".to_string(),
+                                description: Some("Docker Desktop GPU support".to_string()),
+                            },
+                            SelectOption {
+                                value: "none".to_string(),
+                                label: "CPU Only".to_string(),
+                                description: Some("Software transcoding (no GPU passthrough)".to_string()),
+                            },
+                        ]
+                    } else {
+                        vec![
+                            SelectOption {
+                                value: "amd".to_string(),
+                                label: "AMD (VA-API)".to_string(),
+                                description: Some("/dev/dri passthrough".to_string()),
+                            },
+                            SelectOption {
+                                value: "intel".to_string(),
+                                label: "Intel (Quick Sync / VA-API)".to_string(),
+                                description: Some("/dev/dri passthrough".to_string()),
+                            },
+                            SelectOption {
+                                value: "nvidia".to_string(),
+                                label: "NVIDIA (NVENC)".to_string(),
+                                description: Some("NVIDIA Container Toolkit".to_string()),
+                            },
+                            SelectOption {
+                                value: "none".to_string(),
+                                label: "CPU Only".to_string(),
+                                description: Some("No GPU passthrough".to_string()),
+                            },
+                        ]
+                    },
                     when: BTreeMap::new(),
                     placeholder: None,
                 },

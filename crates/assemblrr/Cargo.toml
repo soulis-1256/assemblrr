@@ -13,6 +13,7 @@ assemblrr-core = { workspace = true }
 assemblrr-protocol = { workspace = true }
 axum = { workspace = true }
 clap = { workspace = true }
+dirs = { workspace = true }
 futures-util = { workspace = true }
 hex = { workspace = true }
 rand = { workspace = true }

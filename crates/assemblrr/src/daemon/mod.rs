@@ -19,6 +19,7 @@ use axum::routing::{delete, get, post};
 use axum::Router;
 use rand::Rng;
 use tokio::net::TcpListener;
+use tokio::sync::Notify;
 use tower_http::trace::TraceLayer;
 use tracing::{info, warn};
 
@@ -33,6 +34,8 @@ pub fn generate_daemon_token() -> String {
 
 pub fn build_router(state: Arc<AppState>) -> Router {
     let protected = Router::new()
+        .route("/v1/daemon/ping", get(routes::health::daemon_ping))
+        .route("/v1/daemon/shutdown", post(routes::health::daemon_shutdown))
         .route("/v1/auth/login", post(routes::auth::login))
         .route("/v1/setup/schema", get(routes::setup::get_schema))
         .route("/v1/setup/verify/{step}", post(routes::setup::verify_step))
@@ -129,6 +132,7 @@ pub async fn run_daemon(port: u16, config_path: PathBuf, state_dir: PathBuf) -> 
 
     spawn_background_watchers(state.clone());
 
+    let shutdown_notify = state.shutdown.clone();
     let app = build_router(state);
 
     info!(
@@ -140,7 +144,7 @@ pub async fn run_daemon(port: u16, config_path: PathBuf, state_dir: PathBuf) -> 
     );
 
     let serve_result = axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(shutdown_signal(shutdown_notify))
         .await
         .map_err(|e| format!("daemon server error: {e}"));
 
@@ -149,7 +153,7 @@ pub async fn run_daemon(port: u16, config_path: PathBuf, state_dir: PathBuf) -> 
 }
 
 async fn describe_addr_in_use(port: u16, addr: SocketAddr, err: &std::io::Error) -> String {
-    let url = format!("http://127.0.0.1:{port}/v1/health");
+    let url = format!("http://127.0.0.1:{port}/v1/health?quick=true");
     if let Ok(client) = reqwest::Client::builder()
         .timeout(Duration::from_secs(1))
         .build()
@@ -174,7 +178,7 @@ fn remove_owned_token_file(token_path: &Path, expected_token: &str) {
     }
 }
 
-async fn shutdown_signal() {
+async fn shutdown_signal(notify: Arc<Notify>) {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
     };
@@ -196,6 +200,7 @@ async fn shutdown_signal() {
     tokio::select! {
         () = ctrl_c => {}
         () = terminate => {}
+        () = notify.notified() => {}
     }
 }
 
@@ -448,5 +453,122 @@ mod tests {
 
         remove_owned_token_file(&token_path, "token-b");
         assert!(!token_path.exists());
+    }
+
+    #[tokio::test]
+    async fn quick_health_skips_docker_and_shutdown_requires_bearer_auth() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingDocker(Arc<AtomicUsize>);
+        #[async_trait]
+        impl DockerRunner for CountingDocker {
+            async fn is_available(&self) -> bool {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                true
+            }
+            async fn compose_available(&self) -> bool {
+                true
+            }
+            async fn compose_up(&self, _: &Path, _: &[PathBuf], _: &[String]) -> CoreResult<()> {
+                Ok(())
+            }
+            async fn compose_stop(&self, _: &Path, _: &[PathBuf]) -> CoreResult<()> {
+                Ok(())
+            }
+            async fn compose_restart(&self, _: &Path, _: &[PathBuf]) -> CoreResult<()> {
+                Ok(())
+            }
+            async fn compose_ps(&self, _: &Path, _: &[PathBuf]) -> CoreResult<Vec<ContainerPsRow>> {
+                Ok(vec![])
+            }
+            async fn list_known_containers(&self, _: &[String]) -> CoreResult<Vec<ContainerPsRow>> {
+                Ok(vec![])
+            }
+            async fn inspect_health(&self, _: &str) -> Option<String> {
+                None
+            }
+            async fn exec_in_container(&self, _: &str, _: &[&str]) -> CoreResult<String> {
+                Ok(String::new())
+            }
+            async fn container_logs(&self, _: &str, _: u32) -> CoreResult<String> {
+                Ok(String::new())
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        let docker_calls = Arc::new(AtomicUsize::new(0));
+        let state = Arc::new(AppState::new(
+            47821,
+            "secret-token".to_string(),
+            cfg_path,
+            None,
+            Arc::new(CountingDocker(docker_calls.clone())),
+            EventBus::new(16),
+        ));
+        let shutdown_rx = state.shutdown.clone();
+        let app = build_router(state);
+
+        // ?quick=true must not invoke docker info
+        let quick = app
+            .clone()
+            .oneshot(
+                Request::get("/v1/health?quick=true")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(quick.status(), StatusCode::OK);
+        assert_eq!(docker_calls.load(Ordering::SeqCst), 0);
+
+        // /v1/daemon/ping requires bearer auth and never touches docker
+        let ping_unauth = app
+            .clone()
+            .oneshot(Request::get("/v1/daemon/ping").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(ping_unauth.status(), StatusCode::UNAUTHORIZED);
+
+        let ping_ok = app
+            .clone()
+            .oneshot(
+                Request::get("/v1/daemon/ping")
+                    .header(header::AUTHORIZATION, "Bearer secret-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ping_ok.status(), StatusCode::OK);
+        assert_eq!(docker_calls.load(Ordering::SeqCst), 0);
+
+        // /v1/daemon/shutdown requires bearer auth and triggers shutdown notify
+        let stop_unauth = app
+            .clone()
+            .oneshot(
+                Request::post("/v1/daemon/shutdown")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stop_unauth.status(), StatusCode::UNAUTHORIZED);
+
+        let notified = shutdown_rx.notified();
+        tokio::pin!(notified);
+        let stop_ok = app
+            .oneshot(
+                Request::post("/v1/daemon/shutdown")
+                    .header(header::AUTHORIZATION, "Bearer secret-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stop_ok.status(), StatusCode::OK);
+        tokio::time::timeout(Duration::from_secs(1), notified)
+            .await
+            .expect("shutdown notify should fire");
     }
 }

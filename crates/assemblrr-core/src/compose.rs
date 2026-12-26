@@ -21,6 +21,10 @@ pub struct EmbeddedOverlay {
 }
 
 pub fn selected_overlays(cfg: &Config) -> Vec<EmbeddedOverlay> {
+    selected_overlays_for_os(cfg, cfg!(windows))
+}
+
+pub fn selected_overlays_for_os(cfg: &Config, is_windows: bool) -> Vec<EmbeddedOverlay> {
     let mut overlays = vec![EmbeddedOverlay {
         filename: "base.yaml",
         contents: BASE_YAML,
@@ -39,11 +43,11 @@ pub fn selected_overlays(cfg: &Config) -> Vec<EmbeddedOverlay> {
     }
 
     match cfg.media.gpu_transcoding.to_ascii_lowercase().as_str() {
-        "amd" | "vaapi" => overlays.push(EmbeddedOverlay {
+        "amd" | "vaapi" if !is_windows => overlays.push(EmbeddedOverlay {
             filename: "gpu-amd.yaml",
             contents: GPU_AMD_YAML,
         }),
-        "intel" | "qsv" => overlays.push(EmbeddedOverlay {
+        "intel" | "qsv" if !is_windows => overlays.push(EmbeddedOverlay {
             filename: "gpu-intel.yaml",
             contents: GPU_INTEL_YAML,
         }),
@@ -223,6 +227,27 @@ mod tests {
                 "byparr.yaml",
                 "usenet.yaml",
             ]
+        );
+    }
+
+    #[test]
+    fn windows_omits_linux_dev_dri_gpu_overlays() {
+        let mut cfg = sample_cfg();
+        cfg.media.gpu_transcoding = "amd".to_string();
+        let names: Vec<&str> = selected_overlays_for_os(&cfg, true)
+            .into_iter()
+            .map(|o| o.filename)
+            .collect();
+        assert_eq!(names, vec!["base.yaml", "direct-access.yaml"]);
+
+        cfg.media.gpu_transcoding = "nvidia".to_string();
+        let nv_names: Vec<&str> = selected_overlays_for_os(&cfg, true)
+            .into_iter()
+            .map(|o| o.filename)
+            .collect();
+        assert_eq!(
+            nv_names,
+            vec!["base.yaml", "direct-access.yaml", "gpu-nvidia.yaml"]
         );
     }
 }

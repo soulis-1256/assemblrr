@@ -1,14 +1,32 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use assemblrr_protocol::HealthResponse;
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::Json;
+use serde::Deserialize;
+use serde_json::{json, Value};
 
 use crate::daemon::state::AppState;
 
-pub async fn health(State(state): State<Arc<AppState>>) -> Json<HealthResponse> {
+#[derive(Deserialize, Default)]
+pub struct HealthQuery {
+    /// When true, skip probing `docker info` so lightweight CLI checks never
+    /// wake socket-activated `docker.socket`.
+    #[serde(default)]
+    pub quick: bool,
+}
+
+pub async fn health(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<HealthQuery>,
+) -> Json<HealthResponse> {
     let cfg = state.current_config().await;
-    let docker_available = state.docker.is_available().await;
+    let docker_available = if query.quick {
+        false
+    } else {
+        state.docker.is_available().await
+    };
     Json(HealthResponse {
         version: env!("CARGO_PKG_VERSION").to_string(),
         installed: cfg.as_ref().map(|c| c.installed).unwrap_or(false),
@@ -21,4 +39,28 @@ pub async fn health(State(state): State<Arc<AppState>>) -> Json<HealthResponse> 
             .as_ref()
             .map(|c| c.paths.media_dir.display().to_string()),
     })
+}
+
+/// Authenticated lightweight ping verifying `daemon.token` without touching Docker.
+pub async fn daemon_ping(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let cfg = state.current_config().await;
+    Json(json!({
+        "ok": true,
+        "version": env!("CARGO_PKG_VERSION"),
+        "daemon_port": state.port,
+        "installed": cfg.as_ref().map(|c| c.installed).unwrap_or(false),
+    }))
+}
+
+/// Authenticated graceful shutdown trigger used by `assemblrr daemon stop`.
+pub async fn daemon_shutdown(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let shutdown_state = state.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        shutdown_state.request_shutdown();
+    });
+    Json(json!({
+        "ok": true,
+        "message": "assemblrr daemon shutting down",
+    }))
 }

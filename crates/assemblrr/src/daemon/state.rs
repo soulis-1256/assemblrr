@@ -14,7 +14,7 @@ use assemblrr_core::services::{
     ReqwestSonarrClient, ReqwestTmdbClient, SonarrClient, TmdbClient,
 };
 use assemblrr_protocol::StackHealthIssue;
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::{Mutex, Notify, RwLock};
 
 pub struct RuntimeClients {
     pub tmdb: Arc<dyn TmdbClient>,
@@ -33,6 +33,7 @@ pub struct AppState {
     pub docker: Arc<dyn DockerRunner>,
     pub events: EventBus,
     pub setup_lock: Arc<Mutex<()>>,
+    pub shutdown: Arc<Notify>,
     pub clients: RwLock<RuntimeClients>,
 }
 
@@ -54,8 +55,13 @@ impl AppState {
             docker,
             events,
             setup_lock: Arc::new(Mutex::new(())),
+            shutdown: Arc::new(Notify::new()),
             clients: RwLock::new(runtime),
         }
+    }
+
+    pub fn request_shutdown(&self) {
+        self.shutdown.notify_waiters();
     }
 
     pub async fn current_config(&self) -> Option<Config> {

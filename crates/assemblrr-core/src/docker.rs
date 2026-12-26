@@ -50,6 +50,17 @@ pub trait DockerRunner: Send + Sync {
     }
 }
 
+fn docker_command() -> Command {
+    #[allow(unused_mut)]
+    let mut cmd = Command::new("docker");
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct CliDockerRunner;
 
@@ -70,7 +81,7 @@ impl CliDockerRunner {
     }
 
     async fn run_docker(&self, args: &[String]) -> CoreResult<String> {
-        let output = Command::new("docker")
+        let output = docker_command()
             .args(args)
             .output()
             .await
@@ -93,7 +104,7 @@ impl CliDockerRunner {
 #[async_trait]
 impl DockerRunner for CliDockerRunner {
     async fn is_available(&self) -> bool {
-        Command::new("docker")
+        docker_command()
             .arg("info")
             .output()
             .await
@@ -102,7 +113,7 @@ impl DockerRunner for CliDockerRunner {
     }
 
     async fn compose_available(&self) -> bool {
-        Command::new("docker")
+        docker_command()
             .args(["compose", "version"])
             .output()
             .await
@@ -203,7 +214,7 @@ impl DockerRunner for CliDockerRunner {
     }
 
     async fn inspect_health(&self, container_name: &str) -> Option<String> {
-        let output = Command::new("docker")
+        let output = docker_command()
             .args([
                 "inspect",
                 "--format={{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}",
@@ -226,7 +237,7 @@ impl DockerRunner for CliDockerRunner {
     }
 
     async fn container_logs(&self, container_name: &str, tail: u32) -> CoreResult<String> {
-        let inspect = Command::new("docker")
+        let inspect = docker_command()
             .args([
                 "inspect",
                 "--format=Status={{.State.Status}} ExitCode={{.State.ExitCode}}{{if .State.Error}} Error={{.State.Error}}{{end}}",
@@ -245,7 +256,7 @@ impl DockerRunner for CliDockerRunner {
                 }
             }
         }
-        let output = Command::new("docker")
+        let output = docker_command()
             .args(["logs", "--tail", &tail.to_string(), container_name])
             .output()
             .await
