@@ -1,4 +1,4 @@
-# Include: Sonarr 1080p profile (guide-backed WEB-1080p)
+# Include: Sonarr 1080p profile (guide-backed WEB-1080p with Bluray/HDTV/720p fallback)
 
 quality_profiles:
   - trash_id: 72dae194fc92bf828f32cde7744e51a1  # WEB-1080p
@@ -6,3 +6,20 @@ quality_profiles:
     reset_unmatched_scores:
       enabled: true
     min_format_score: -1000
+    upgrade:
+      allowed: true
+      until_quality: WEB 1080p
+      until_score: 10000
+    qualities:
+      - name: WEB 1080p
+        qualities:
+          - WEBDL-1080p
+          - WEBRip-1080p
+      - name: Bluray-1080p
+      - name: HDTV-1080p
+      - name: WEB 720p
+        qualities:
+          - WEBDL-720p
+          - WEBRip-720p
+      - name: Bluray-720p
+      - name: HDTV-720p

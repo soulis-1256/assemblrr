@@ -1,5 +1,6 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use assemblrr_protocol::{
     AvailabilityState, CastMember, CatalogHomeResponse, CatalogItem, CatalogRow,
@@ -9,14 +10,15 @@ use assemblrr_protocol::{
 
 use crate::error::CoreResult;
 use crate::requests::{
-    compute_percent, map_qbit_state, parse_eta_seconds, queue_record_is_importing,
+    compute_percent, episode_has_aired, map_qbit_state, parse_eta_seconds,
+    queue_record_is_importing,
 };
 use crate::services::tmdb::{
     tmdb_backdrop_url, tmdb_poster_url, tmdb_profile_url, tmdb_still_url,
 };
 use crate::services::{
     ArrQueueRecord, JellyfinClient, JellyfinLibraryItem, QbitClient, QbitTorrentInfo, RadarrClient,
-    RadarrMovie, SonarrClient, SonarrSeries, TmdbClient, TmdbSummary,
+    RadarrMovie, SonarrClient, SonarrEpisode, SonarrSeries, TmdbClient, TmdbSummary,
 };
 
 pub struct CatalogEngine {
@@ -29,12 +31,13 @@ pub struct CatalogEngine {
 
 struct LibrarySnapshot {
     jf_movies_by_tmdb: HashMap<u64, JellyfinLibraryItem>,
+    jf_series_by_id: HashMap<String, JellyfinLibraryItem>,
     jf_series_by_tmdb: HashMap<u64, JellyfinLibraryItem>,
     jf_series_by_tvdb: HashMap<u64, JellyfinLibraryItem>,
     radarr_movies_by_tmdb: HashMap<u64, RadarrMovie>,
     radarr_queue_by_tmdb: HashMap<u64, ArrQueueRecord>,
     sonarr_series_by_tvdb: HashMap<u64, SonarrSeries>,
-    sonarr_queue_by_tvdb: HashMap<u64, ArrQueueRecord>,
+    sonarr_queue_by_tvdb: HashMap<u64, Vec<ArrQueueRecord>>,
     qbit_by_hash: HashMap<String, QbitTorrentInfo>,
 }
 
@@ -58,6 +61,7 @@ impl CatalogEngine {
     async fn snapshot(&self, jf_token: Option<&str>) -> LibrarySnapshot {
         let mut snap = LibrarySnapshot {
             jf_movies_by_tmdb: HashMap::new(),
+            jf_series_by_id: HashMap::new(),
             jf_series_by_tmdb: HashMap::new(),
             jf_series_by_tvdb: HashMap::new(),
             radarr_movies_by_tmdb: HashMap::new(),
@@ -81,6 +85,7 @@ impl CatalogEngine {
             }
             if let Ok(list) = series {
                 for s in list {
+                    snap.jf_series_by_id.insert(s.id.clone(), s.clone());
                     if let Some(tmdb) = s.tmdb_id {
                         snap.jf_series_by_tmdb.insert(tmdb, s.clone());
                     }
@@ -133,7 +138,7 @@ impl CatalogEngine {
                         })
                     });
                     if let Some(id) = tvdb {
-                        snap.sonarr_queue_by_tvdb.insert(id, rec);
+                        snap.sonarr_queue_by_tvdb.entry(id).or_default().push(rec);
                     }
                 }
             }
@@ -178,7 +183,13 @@ impl CatalogEngine {
                         title: "Continue Watching".to_string(),
                         items: items
                             .into_iter()
-                            .map(|item| jellyfin_item_to_catalog_item(&item, self.jellyfin.base_url()))
+                            .map(|item| {
+                                jellyfin_item_to_catalog_item(
+                                    &item,
+                                    self.jellyfin.base_url(),
+                                    Some(&snap),
+                                )
+                            })
                             .collect(),
                     });
                 }
@@ -190,7 +201,13 @@ impl CatalogEngine {
                         title: "Next Up".to_string(),
                         items: items
                             .into_iter()
-                            .map(|item| jellyfin_item_to_catalog_item(&item, self.jellyfin.base_url()))
+                            .map(|item| {
+                                jellyfin_item_to_catalog_item(
+                                    &item,
+                                    self.jellyfin.base_url(),
+                                    Some(&snap),
+                                )
+                            })
                             .collect(),
                     });
                 }
@@ -200,10 +217,18 @@ impl CatalogEngine {
         // 2. Local Library row (surfaces immediately playable Jellyfin items even before searching)
         let mut library_items: Vec<CatalogItem> = Vec::new();
         for m in snap.jf_movies_by_tmdb.values() {
-            library_items.push(jellyfin_item_to_catalog_item(m, self.jellyfin.base_url()));
+            library_items.push(jellyfin_item_to_catalog_item(
+                m,
+                self.jellyfin.base_url(),
+                Some(&snap),
+            ));
         }
         for s in snap.jf_series_by_tmdb.values() {
-            library_items.push(jellyfin_item_to_catalog_item(s, self.jellyfin.base_url()));
+            library_items.push(jellyfin_item_to_catalog_item(
+                s,
+                self.jellyfin.base_url(),
+                Some(&snap),
+            ));
         }
         if !library_items.is_empty() {
             library_items.sort_by(|a, b| a.title.cmp(&b.title));
@@ -394,8 +419,27 @@ impl CatalogEngine {
         }
 
         let sonarr_series = tvdb_id.and_then(|id| snap.sonarr_series_by_tvdb.get(&id));
-        let sonarr_queue = tvdb_id.and_then(|id| snap.sonarr_queue_by_tvdb.get(&id));
+        let sonarr_episodes: Vec<SonarrEpisode> = match (&self.sonarr, sonarr_series) {
+            (Some(sonarr), Some(series)) => sonarr.list_episodes(series.id).await.unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        let sonarr_ep_by_se: HashMap<(u32, u32), &SonarrEpisode> = sonarr_episodes
+            .iter()
+            .map(|e| ((e.season_number, e.episode_number), e))
+            .collect();
+
+        let sonarr_queue_items: &[ArrQueueRecord] = tvdb_id
+            .and_then(|id| snap.sonarr_queue_by_tvdb.get(&id))
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let sonarr_queue = sonarr_queue_items.first();
         let download = sonarr_queue.map(|q| queue_to_progress("sonarr", q, &snap.qbit_by_hash));
+
+        let queue_by_ep_id: HashMap<u64, &ArrQueueRecord> = sonarr_queue_items
+            .iter()
+            .filter_map(|q| q.episode_id.map(|eid| (eid, q)))
+            .collect();
+        let unscoped_series_queue = sonarr_queue_items.iter().find(|q| q.episode_id.is_none());
 
         // Fetch TMDB episode lists for up to first 6 seasons (keeps detail response snappy)
         let mut seasons = Vec::with_capacity(detail.seasons.len());
@@ -415,31 +459,63 @@ impl CatalogEngine {
 
             let sonarr_season = sonarr_series
                 .and_then(|ss| ss.seasons.iter().find(|ss_s| ss_s.season_number == s.season_number));
-            let monitored = sonarr_season.map(|ss| ss.monitored).unwrap_or(false);
+            let season_monitored = sonarr_season.map(|ss| ss.monitored).unwrap_or(false);
 
             let mut episodes = Vec::new();
             let mut available_count = 0u32;
+            let mut any_ep_requested = false;
+            let mut season_queue: Option<&ArrQueueRecord> = None;
 
             if !tmdb_eps.is_empty() {
                 for ep in tmdb_eps {
                     let jf_ep = ep_by_se.get(&(ep.season_number, ep.episode_number)).copied();
+                    let sonarr_ep = sonarr_ep_by_se
+                        .get(&(ep.season_number, ep.episode_number))
+                        .copied();
+                    let ep_monitored = match sonarr_ep {
+                        Some(se) => se.monitored,
+                        None => season_monitored,
+                    };
+                    let ep_queue = sonarr_ep
+                        .and_then(|se| queue_by_ep_id.get(&se.id).copied())
+                        .or_else(|| {
+                            if ep_monitored {
+                                unscoped_series_queue
+                            } else {
+                                None
+                            }
+                        });
+                    if season_queue.is_none() && ep_queue.is_some() {
+                        season_queue = ep_queue;
+                    }
+                    let ep_download =
+                        ep_queue.map(|q| queue_to_progress("sonarr", q, &snap.qbit_by_hash));
+
                     let ep_avail = if jf_ep.is_some() {
                         available_count += 1;
                         if first_playable_episode_id.is_none() {
                             first_playable_episode_id = jf_ep.map(|j| j.id.clone());
                         }
                         AvailabilityState::Available
-                    } else if let Some(dl) = &download {
+                    } else if let Some(dl) = &ep_download {
                         if dl.status.eq_ignore_ascii_case("importing") {
                             AvailabilityState::Importing
                         } else {
                             AvailabilityState::Downloading
                         }
-                    } else if monitored {
+                    } else if ep_monitored {
+                        any_ep_requested = true;
                         AvailabilityState::Requested
                     } else {
                         AvailabilityState::NotInLibrary
                     };
+
+                    let air_date = ep.air_date.or_else(|| {
+                        sonarr_ep
+                            .and_then(|se| se.air_date_utc.as_deref())
+                            .and_then(|s| s.get(..10))
+                            .map(ToOwned::to_owned)
+                    });
 
                     episodes.push(EpisodeInfo {
                         season_number: ep.season_number,
@@ -447,11 +523,12 @@ impl CatalogEngine {
                         title: ep.name,
                         overview: ep.overview,
                         still_url: tmdb_still_url(ep.still_path.as_deref()),
+                        air_date,
                         availability: ep_avail,
                         jellyfin_id: jf_ep.map(|j| j.id.clone()),
                         resume_position_ticks: jf_ep.map(|j| j.position_ticks),
                         runtime_ticks: jf_ep.map(|j| j.runtime_ticks),
-                        download: None,
+                        download: ep_download,
                     });
                 }
             } else {
@@ -466,14 +543,28 @@ impl CatalogEngine {
                         .find(|ep| ep.season_number == Some(s.season_number))
                         .map(|ep| ep.id.clone());
                 }
+                any_ep_requested = sonarr_episodes.iter().any(|e| {
+                    e.season_number == s.season_number && e.monitored && !e.has_file
+                });
+                season_queue = sonarr_episodes
+                    .iter()
+                    .filter(|e| e.season_number == s.season_number)
+                    .find_map(|e| queue_by_ep_id.get(&e.id).copied())
+                    .or_else(|| {
+                        if season_monitored || any_ep_requested {
+                            unscoped_series_queue
+                        } else {
+                            None
+                        }
+                    });
             }
 
             let total_ep_count = s.episode_count.max(episodes.len() as u32);
             let season_state = compute_season_availability(
                 available_count,
                 total_ep_count,
-                monitored,
-                sonarr_queue,
+                season_monitored || any_ep_requested,
+                season_queue,
             );
             if available_count > 0 {
                 any_available = true;
@@ -487,7 +578,7 @@ impl CatalogEngine {
                 name: s.name.clone(),
                 episode_count: total_ep_count,
                 available_count,
-                monitored,
+                monitored: season_monitored,
                 availability: season_state,
                 poster_url: tmdb_poster_url(s.poster_path.as_deref()),
                 episodes,
@@ -501,6 +592,11 @@ impl CatalogEngine {
             .map(|e| e.id.clone())
             .or(first_playable_episode_id);
 
+        let any_season_requested = seasons
+            .iter()
+            .any(|s| s.availability == AvailabilityState::Requested);
+        let any_monitored_episode = sonarr_episodes.iter().any(|e| e.monitored && !e.has_file);
+
         let overall_availability = if all_available && any_available {
             AvailabilityState::Available
         } else if any_available {
@@ -511,20 +607,21 @@ impl CatalogEngine {
             } else {
                 AvailabilityState::Downloading
             }
-        } else if sonarr_series.map(|s| s.monitored).unwrap_or(false) {
+        } else if any_season_requested
+            || any_monitored_episode
+            || sonarr_series.map(|s| s.monitored).unwrap_or(false)
+        {
             AvailabilityState::Requested
         } else {
             AvailabilityState::NotInLibrary
         };
 
-        let any_season_requested = seasons
-            .iter()
-            .any(|s| s.availability == AvailabilityState::Requested);
         let diagnostics = self
             .compute_tv_diagnostics(
                 overall_availability,
-                any_season_requested,
+                any_season_requested || any_monitored_episode,
                 sonarr_series.map(|s| s.id),
+                &sonarr_episodes,
             )
             .await;
 
@@ -710,6 +807,7 @@ impl CatalogEngine {
         overall: AvailabilityState,
         any_season_requested: bool,
         series_id: Option<u64>,
+        sonarr_episodes: &[SonarrEpisode],
     ) -> Option<RequestDiagnostics> {
         let should_check = matches!(
             overall,
@@ -790,6 +888,7 @@ impl CatalogEngine {
             return None;
         }
 
+        let series_ep_ids: HashSet<u64> = sonarr_episodes.iter().map(|e| e.id).collect();
         let searching = cmds.iter().any(|c| {
             let active = matches!(
                 c.status.to_ascii_lowercase().as_str(),
@@ -799,10 +898,11 @@ impl CatalogEngine {
                 return false;
             }
             let targets_series = series_id.is_some_and(|id| c.target_ids.contains(&id));
+            let targets_episode = !series_ep_ids.is_empty()
+                && c.episode_ids.iter().any(|eid| series_ep_ids.contains(eid));
             match c.name.as_str() {
-                "SeriesSearch" | "SeasonSearch" | "EpisodeSearch" => {
-                    c.target_ids.is_empty() || targets_series
-                }
+                "SeriesSearch" | "SeasonSearch" => c.target_ids.is_empty() || targets_series,
+                "EpisodeSearch" => targets_episode || targets_series,
                 "RefreshSeries" => targets_series,
                 "MissingEpisodeSearch" => true,
                 _ => false,
@@ -820,6 +920,32 @@ impl CatalogEngine {
                 searching: true,
                 can_retry_search: false,
             });
+        }
+
+        let monitored_missing: Vec<&SonarrEpisode> = sonarr_episodes
+            .iter()
+            .filter(|e| e.monitored && !e.has_file)
+            .collect();
+        if !monitored_missing.is_empty() {
+            let now_unix = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            if monitored_missing
+                .iter()
+                .all(|e| !episode_has_aired(e, now_unix))
+            {
+                return Some(RequestDiagnostics {
+                    state: "unreleased".to_string(),
+                    summary: "Monitored — awaiting episode air date. Sonarr will grab it automatically once aired."
+                        .to_string(),
+                    warnings,
+                    indexer_count,
+                    download_client_count,
+                    searching: false,
+                    can_retry_search: true,
+                });
+            }
         }
 
         Some(RequestDiagnostics {
@@ -912,7 +1038,9 @@ fn merge_summary(
                     .get(&summary.tmdb_id)
                     .or_else(|| resolved_tvdb_id.and_then(|id| snap.jf_series_by_tvdb.get(&id)));
                 let tvdb = resolved_tvdb_id.or_else(|| jf.and_then(|j| j.tvdb_id));
-                let sonarr_q = tvdb.and_then(|id| snap.sonarr_queue_by_tvdb.get(&id));
+                let sonarr_q = tvdb
+                    .and_then(|id| snap.sonarr_queue_by_tvdb.get(&id))
+                    .and_then(|list| list.first());
                 let sonarr_s = tvdb.and_then(|id| snap.sonarr_series_by_tvdb.get(&id));
 
                 if let Some(j) = jf {
@@ -1012,7 +1140,40 @@ pub fn queue_to_progress(
     }
 }
 
-fn jellyfin_item_to_catalog_item(item: &JellyfinLibraryItem, jellyfin_base: &str) -> CatalogItem {
+fn resolve_series_tmdb_id(item: &JellyfinLibraryItem, snap: &LibrarySnapshot) -> u64 {
+    let parent = item
+        .series_id
+        .as_deref()
+        .and_then(|sid| snap.jf_series_by_id.get(sid))
+        .or_else(|| {
+            item.series_name.as_deref().and_then(|name| {
+                snap.jf_series_by_id
+                    .values()
+                    .find(|s| s.name.eq_ignore_ascii_case(name))
+            })
+        });
+    if let Some(series) = parent {
+        if let Some(tmdb) = series.tmdb_id {
+            return tmdb;
+        }
+        if let Some(tvdb) = series.tvdb_id {
+            if let Some(tmdb) = snap
+                .sonarr_series_by_tvdb
+                .get(&tvdb)
+                .and_then(|ss| ss.tmdb_id)
+            {
+                return tmdb;
+            }
+        }
+    }
+    0
+}
+
+fn jellyfin_item_to_catalog_item(
+    item: &JellyfinLibraryItem,
+    jellyfin_base: &str,
+    snap: Option<&LibrarySnapshot>,
+) -> CatalogItem {
     let is_episode = item.item_type.eq_ignore_ascii_case("Episode");
     let is_series = item.item_type.eq_ignore_ascii_case("Series");
     let media_type = if is_episode || is_series {
@@ -1030,10 +1191,28 @@ fn jellyfin_item_to_catalog_item(item: &JellyfinLibraryItem, jellyfin_base: &str
     } else {
         (item.name.clone(), None)
     };
+    // Jellyfin's ProviderIds.Tmdb on an Episode is the episode's own TMDB ID,
+    // never the parent TV show's TMDB ID. Resolve the parent series TMDB ID so
+    // opening details from Continue Watching / Next Up hits `/tv/{series_tmdb_id}`.
+    let tmdb_id = if is_episode {
+        snap.map(|s| resolve_series_tmdb_id(item, s)).unwrap_or(0)
+    } else if is_series {
+        item.tmdb_id
+            .or_else(|| {
+                snap.and_then(|s| {
+                    item.tvdb_id
+                        .and_then(|tvdb| s.sonarr_series_by_tvdb.get(&tvdb))
+                        .and_then(|ss| ss.tmdb_id)
+                })
+            })
+            .unwrap_or(0)
+    } else {
+        item.tmdb_id.unwrap_or(0)
+    };
     let img_id = item.series_id.as_deref().unwrap_or(&item.id);
     CatalogItem {
         media_type,
-        tmdb_id: item.tmdb_id.unwrap_or(0),
+        tmdb_id,
         title,
         subtitle,
         overview: item.overview.clone(),
@@ -1157,6 +1336,7 @@ mod tests {
                     name: format!("S{season}E1"),
                     overview: None,
                     still_path: None,
+                    air_date: Some("2025-01-01".into()),
                 },
                 TmdbEpisode {
                     season_number: season,
@@ -1164,6 +1344,7 @@ mod tests {
                     name: format!("S{season}E2"),
                     overview: None,
                     still_path: None,
+                    air_date: Some("2025-01-08".into()),
                 },
             ])
         }
@@ -1592,6 +1773,8 @@ mod tests {
                 download_clients: 1,
                 commands: vec![ArrCommand {
                     target_ids: vec![3],
+                    episode_ids: vec![],
+                    season_number: None,
                     name: "MoviesSearch".into(),
                     status: "started".into(),
                 }],
@@ -1622,6 +1805,8 @@ mod tests {
                 download_clients: 1,
                 commands: vec![ArrCommand {
                     target_ids: vec![30],
+                    episode_ids: vec![],
+                    season_number: None,
                     name: "RefreshMovie".into(),
                     status: "started".into(),
                 }],
@@ -1652,6 +1837,8 @@ mod tests {
                 download_clients: 1,
                 commands: vec![ArrCommand {
                     target_ids: vec![999],
+                    episode_ids: vec![],
+                    season_number: None,
                     name: "MoviesSearch".into(),
                     status: "started".into(),
                 }],
@@ -1663,5 +1850,209 @@ mod tests {
         let diag4 = d4.diagnostics.unwrap();
         assert_eq!(diag4.state, "no_releases");
         assert!(diag4.can_retry_search);
+    }
+
+    #[tokio::test]
+    async fn tv_detail_reflects_single_episode_monitoring_without_marking_whole_season() {
+        struct SingleEpSonarr;
+        #[async_trait]
+        impl SonarrClient for SingleEpSonarr {
+            async fn list_series(&self) -> CoreResult<Vec<SonarrSeries>> {
+                Ok(vec![SonarrSeries {
+                    tmdb_id: Some(50),
+                    id: 11,
+                    tvdb_id: 9001,
+                    title: "Partial Show".into(),
+                    monitored: true,
+                    seasons: vec![SonarrSeason {
+                        season_number: 2,
+                        monitored: false,
+                        episode_file_count: 0,
+                        episode_count: 2,
+                    }],
+                }])
+            }
+            async fn list_episodes(&self, _: u64) -> CoreResult<Vec<SonarrEpisode>> {
+                Ok(vec![
+                    SonarrEpisode {
+                        id: 201,
+                        series_id: 11,
+                        season_number: 2,
+                        episode_number: 1,
+                        title: None,
+                        monitored: true,
+                        has_file: false,
+                        air_date_utc: Some("2020-01-01T00:00:00Z".into()),
+                    },
+                    SonarrEpisode {
+                        id: 202,
+                        series_id: 11,
+                        season_number: 2,
+                        episode_number: 2,
+                        title: None,
+                        monitored: false,
+                        has_file: false,
+                        air_date_utc: Some("2020-01-08T00:00:00Z".into()),
+                    },
+                ])
+            }
+            async fn lookup_by_tvdb(&self, _: u64) -> CoreResult<Option<serde_json::Value>> {
+                Ok(None)
+            }
+            async fn get_queue(&self) -> CoreResult<Vec<ArrQueueRecord>> {
+                Ok(vec![])
+            }
+            async fn list_root_folders(&self) -> CoreResult<Vec<ArrRootFolder>> {
+                Ok(vec![])
+            }
+            async fn list_quality_profiles(&self) -> CoreResult<Vec<ArrQualityProfile>> {
+                Ok(vec![])
+            }
+            async fn add_series(
+                &self,
+                _: serde_json::Value,
+                _: Option<&[u32]>,
+                _: u64,
+                _: &str,
+            ) -> CoreResult<SonarrSeries> {
+                unreachable!()
+            }
+            async fn monitor_seasons_and_search(&self, _: u64, _: &[u32]) -> CoreResult<()> {
+                Ok(())
+            }
+            async fn delete_queue_item(&self, _: u64, _: bool) -> CoreResult<()> {
+                Ok(())
+            }
+            async fn unmonitor_seasons(&self, _: u64, _: &[u32]) -> CoreResult<()> {
+                Ok(())
+            }
+            async fn delete_series(&self, _: u64, _: bool) -> CoreResult<()> {
+                Ok(())
+            }
+            async fn check_health(&self) -> CoreResult<()> {
+                Ok(())
+            }
+            async fn indexer_count(&self) -> CoreResult<usize> {
+                Ok(1)
+            }
+            async fn download_client_count(&self) -> CoreResult<usize> {
+                Ok(1)
+            }
+        }
+
+        let engine = CatalogEngine::new(
+            Arc::new(FakeTmdb),
+            Arc::new(FakeJellyfin),
+            None,
+            Some(Arc::new(SingleEpSonarr)),
+            None,
+        );
+        let tv = engine
+            .tv_detail(50, Some("user1"), Some("tok"))
+            .await
+            .unwrap();
+        let s2 = &tv.seasons[1];
+        assert!(!s2.monitored);
+        assert_eq!(s2.episodes[0].availability, AvailabilityState::Requested);
+        assert_eq!(s2.episodes[1].availability, AvailabilityState::NotInLibrary);
+    }
+
+    #[tokio::test]
+    async fn continue_watching_episode_uses_parent_series_tmdb_id_not_episode_tmdb_id() {
+        struct ResumeEpisodeJellyfin;
+        #[async_trait]
+        impl JellyfinClient for ResumeEpisodeJellyfin {
+            fn base_url(&self) -> &str {
+                "http://127.0.0.1:8096"
+            }
+            async fn authenticate_by_name(&self, _: &str, _: &str) -> CoreResult<JellyfinAuthSession> {
+                unreachable!()
+            }
+            async fn resume_items(&self, _: &str, _: &str) -> CoreResult<Vec<JellyfinLibraryItem>> {
+                Ok(vec![JellyfinLibraryItem {
+                    id: "ep-s1e2".into(),
+                    item_type: "Episode".into(),
+                    name: "The Sorting Hat".into(),
+                    series_name: Some("Harry Potter".into()),
+                    series_id: Some("series-hp".into()),
+                    season_number: Some(1),
+                    episode_number: Some(2),
+                    overview: None,
+                    year: Some(2026),
+                    // Episode's own TMDB ID, which 404s on /3/tv/{id}
+                    tmdb_id: Some(8206300),
+                    tvdb_id: None,
+                    position_ticks: 1_000_000_000,
+                    runtime_ticks: 36_000_000_000,
+                }])
+            }
+            async fn next_up_items(&self, _: &str, _: &str) -> CoreResult<Vec<JellyfinLibraryItem>> {
+                self.resume_items("", "").await
+            }
+            async fn list_movies(&self, _: &str) -> CoreResult<Vec<JellyfinLibraryItem>> {
+                Ok(vec![])
+            }
+            async fn list_series(&self, _: &str) -> CoreResult<Vec<JellyfinLibraryItem>> {
+                Ok(vec![JellyfinLibraryItem {
+                    id: "series-hp".into(),
+                    item_type: "Series".into(),
+                    name: "Harry Potter".into(),
+                    series_name: None,
+                    series_id: None,
+                    season_number: None,
+                    episode_number: None,
+                    overview: None,
+                    year: Some(2026),
+                    tmdb_id: Some(224377),
+                    tvdb_id: Some(433637),
+                    position_ticks: 0,
+                    runtime_ticks: 0,
+                }])
+            }
+            async fn list_series_episodes(
+                &self,
+                _: &str,
+                _: Option<&str>,
+                _: &str,
+            ) -> CoreResult<Vec<JellyfinLibraryItem>> {
+                Ok(vec![])
+            }
+            async fn get_item_detail(
+                &self,
+                _: &str,
+                _: Option<&str>,
+                _: &str,
+            ) -> CoreResult<JellyfinItemDetail> {
+                unreachable!()
+            }
+            async fn get_media_segments(&self, _: &str, _: &str) -> CoreResult<Vec<MediaSegment>> {
+                Ok(vec![])
+            }
+            async fn report_playback(&self, _: &str, _: &JellyfinPlaybackReport) -> CoreResult<()> {
+                Ok(())
+            }
+            async fn trigger_library_refresh_safe(&self, _: &str) -> CoreResult<bool> {
+                Ok(true)
+            }
+        }
+
+        let engine = CatalogEngine::new(
+            Arc::new(FakeTmdb),
+            Arc::new(ResumeEpisodeJellyfin),
+            None,
+            None,
+            None,
+        );
+        let home = engine.home(Some("user1"), Some("tok")).await.unwrap();
+        let cw = home
+            .rows
+            .iter()
+            .find(|r| r.id == "continue_watching")
+            .unwrap();
+        assert_eq!(cw.items[0].media_type, MediaType::Tv);
+        assert_eq!(cw.items[0].tmdb_id, 224377);
+        assert_eq!(cw.items[0].jellyfin_id.as_deref(), Some("ep-s1e2"));
+        let next_up = home.rows.iter().find(|r| r.id == "next_up").unwrap();
+        assert_eq!(next_up.items[0].tmdb_id, 224377);
     }
 }

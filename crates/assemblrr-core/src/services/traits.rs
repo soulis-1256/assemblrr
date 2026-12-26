@@ -58,6 +58,7 @@ pub struct TmdbEpisode {
     pub name: String,
     pub overview: Option<String>,
     pub still_path: Option<String>,
+    pub air_date: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -261,6 +262,10 @@ pub struct ArrHealthCheck {
 pub struct ArrCommand {
     /// Local movie or series IDs explicitly targeted by the command.
     pub target_ids: Vec<u64>,
+    /// Local Sonarr episode IDs explicitly targeted by an `EpisodeSearch` command.
+    pub episode_ids: Vec<u64>,
+    /// Season number explicitly targeted by a `SeasonSearch` command.
+    pub season_number: Option<u32>,
     pub name: String,
     pub status: String,
 }
@@ -292,11 +297,32 @@ pub struct QbitTorrentInfo {
     pub amount_left: u64,
     pub dlspeed: u64,
     pub eta: Option<u64>,
+    pub downloaded: u64,
+    pub num_seeds: u64,
+    pub added_on: i64,
 }
 
 #[async_trait]
 pub trait QbitClient: Send + Sync {
     async fn list_torrents(&self) -> CoreResult<Vec<QbitTorrentInfo>>;
+    async fn list_trackers(&self, _hash: &str) -> CoreResult<Vec<String>> {
+        Ok(vec![])
+    }
+    async fn add_trackers_and_reannounce(&self, _hash: &str, _urls: &[String]) -> CoreResult<()> {
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SonarrEpisode {
+    pub id: u64,
+    pub series_id: u64,
+    pub season_number: u32,
+    pub episode_number: u32,
+    pub title: Option<String>,
+    pub monitored: bool,
+    pub has_file: bool,
+    pub air_date_utc: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -334,6 +360,14 @@ pub trait RadarrClient: Send + Sync {
     async fn list_quality_profiles(&self) -> CoreResult<Vec<ArrQualityProfile>>;
     async fn add_movie(&self, req: &AddMovieRequest) -> CoreResult<RadarrMovie>;
     async fn delete_queue_item(&self, queue_id: u64, remove_from_client: bool) -> CoreResult<()>;
+    async fn delete_queue_item_with_options(
+        &self,
+        queue_id: u64,
+        remove_from_client: bool,
+        _blocklist: bool,
+    ) -> CoreResult<()> {
+        self.delete_queue_item(queue_id, remove_from_client).await
+    }
     async fn delete_movie(&self, movie_id: u64, delete_files: bool) -> CoreResult<()>;
     async fn check_health(&self) -> CoreResult<()>;
     async fn get_health(&self) -> CoreResult<Vec<ArrHealthCheck>> {
@@ -372,7 +406,31 @@ pub trait SonarrClient: Send + Sync {
         series_id: u64,
         seasons: &[u32],
     ) -> CoreResult<()>;
+    async fn monitor_seasons(&self, series_id: u64, seasons: &[u32]) -> CoreResult<()> {
+        self.monitor_seasons_and_search(series_id, seasons).await
+    }
+    async fn set_series_monitored(&self, _series_id: u64, _monitored: bool) -> CoreResult<()> {
+        Ok(())
+    }
+    async fn list_episodes(&self, _series_id: u64) -> CoreResult<Vec<SonarrEpisode>> {
+        Ok(vec![])
+    }
+    async fn set_episodes_monitored(
+        &self,
+        _episode_ids: &[u64],
+        _monitored: bool,
+    ) -> CoreResult<()> {
+        Ok(())
+    }
     async fn delete_queue_item(&self, queue_id: u64, remove_from_client: bool) -> CoreResult<()>;
+    async fn delete_queue_item_with_options(
+        &self,
+        queue_id: u64,
+        remove_from_client: bool,
+        _blocklist: bool,
+    ) -> CoreResult<()> {
+        self.delete_queue_item(queue_id, remove_from_client).await
+    }
     async fn unmonitor_seasons(&self, series_id: u64, seasons: &[u32]) -> CoreResult<()>;
     async fn delete_series(&self, series_id: u64, delete_files: bool) -> CoreResult<()>;
     async fn check_health(&self) -> CoreResult<()>;
@@ -390,6 +448,19 @@ pub trait SonarrClient: Send + Sync {
     }
     async fn trigger_series_search(&self, _series_id: u64) -> CoreResult<()> {
         Ok(())
+    }
+    async fn trigger_season_search(
+        &self,
+        _series_id: u64,
+        _season_number: u32,
+    ) -> CoreResult<Option<u64>> {
+        Ok(None)
+    }
+    async fn trigger_episode_search(&self, _episode_ids: &[u64]) -> CoreResult<Option<u64>> {
+        Ok(None)
+    }
+    async fn command_status(&self, _command_id: u64) -> CoreResult<Option<String>> {
+        Ok(None)
     }
 }
 

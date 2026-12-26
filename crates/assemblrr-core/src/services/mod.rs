@@ -11,7 +11,7 @@ pub mod traits;
 pub use bazarr::{read_bazarr_api_key, ReqwestBazarrClient};
 pub use jellyfin::{build_mediabrowser_header, ReqwestJellyfinClient};
 pub use prowlarr::ReqwestProwlarrClient;
-pub use qbit::{write_qbit_preconf, ReqwestQbitClient};
+pub use qbit::{find_corrupted_trackers, write_qbit_preconf, ReqwestQbitClient};
 pub use radarr::ReqwestRadarrClient;
 pub use recyclarr::{quality_profile_target, sync_recyclarr};
 pub use sonarr::ReqwestSonarrClient;

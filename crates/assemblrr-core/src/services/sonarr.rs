@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use crate::error::{CoreError, CoreResult};
 use crate::services::traits::{
     ArrCommand, ArrHealthCheck, ArrQualityProfile, ArrQueueRecord, ArrRootFolder, SonarrClient,
-    SonarrSeason, SonarrSeries,
+    SonarrEpisode, SonarrSeason, SonarrSeries,
 };
 
 fn validate_seasons(series: &Value, requested: &[u32]) -> CoreResult<()> {
@@ -449,7 +449,7 @@ impl SonarrClient for ReqwestSonarrClient {
             obj.insert(
                 "addOptions".to_string(),
                 json!({
-                    "searchForMissingEpisodes": true,
+                    "searchForMissingEpisodes": false,
                     "searchForCutoffUnmetEpisodes": false,
                     "monitor": if seasons.is_some() { "none" } else { "all" },
                 }),
@@ -482,11 +482,7 @@ impl SonarrClient for ReqwestSonarrClient {
         Ok(s.into())
     }
 
-    async fn monitor_seasons_and_search(
-        &self,
-        series_id: u64,
-        seasons: &[u32],
-    ) -> CoreResult<()> {
+    async fn monitor_seasons(&self, series_id: u64, seasons: &[u32]) -> CoreResult<()> {
         let mut raw: Value = self
             .get_json(&format!("/api/v3/series/{series_id}"))
             .await?;
@@ -505,30 +501,110 @@ impl SonarrClient for ReqwestSonarrClient {
                 }
             }
         }
-        self
-            .put_json(&format!("/api/v3/series/{series_id}"), &raw)
+        self.put_json(&format!("/api/v3/series/{series_id}"), &raw)
             .await?;
 
-        for &season in seasons {
-            self
-                .post_json(
-                    "/api/v3/command",
-                    &json!({
-                        "name": "SeasonSearch",
-                        "seriesId": series_id,
-                        "seasonNumber": season,
-                    }),
-                )
-                .await?;
+        // In Sonarr v4, flipping season.monitored=true via PUT /series/{id} does not
+        // re-monitor individual episodes that were previously unmonitored. Ensure all
+        // episodes in the requested seasons are monitored too.
+        if let Ok(eps) = self.list_episodes(series_id).await {
+            let ep_ids: Vec<u64> = eps
+                .into_iter()
+                .filter(|e| seasons.contains(&e.season_number) && !e.monitored)
+                .map(|e| e.id)
+                .collect();
+            if !ep_ids.is_empty() {
+                self.set_episodes_monitored(&ep_ids, true).await?;
+            }
         }
         Ok(())
     }
 
+    async fn monitor_seasons_and_search(
+        &self,
+        series_id: u64,
+        seasons: &[u32],
+    ) -> CoreResult<()> {
+        self.monitor_seasons(series_id, seasons).await?;
+
+        for &season in seasons {
+            let _ = self.trigger_season_search(series_id, season).await?;
+        }
+        Ok(())
+    }
+
+    async fn set_series_monitored(&self, series_id: u64, monitored: bool) -> CoreResult<()> {
+        let path = format!("/api/v3/series/{series_id}");
+        let mut raw: Value = self.get_json(&path).await?;
+        if raw.get("monitored").and_then(Value::as_bool) == Some(monitored) {
+            return Ok(());
+        }
+        if let Some(obj) = raw.as_object_mut() {
+            obj.insert("monitored".to_string(), json!(monitored));
+        }
+        self.put_json(&path, &raw).await?;
+        Ok(())
+    }
+
+    async fn list_episodes(&self, series_id: u64) -> CoreResult<Vec<SonarrEpisode>> {
+        let raw: Vec<RawEpisode> = self
+            .get_json(&format!("/api/v3/episode?seriesId={series_id}"))
+            .await?;
+        Ok(raw
+            .into_iter()
+            .map(|e| {
+                let title = e.title.and_then(|t| {
+                    let trimmed = t.trim();
+                    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("tba") {
+                        None
+                    } else {
+                        Some(trimmed.to_string())
+                    }
+                });
+                SonarrEpisode {
+                    id: e.id,
+                    series_id: e.series_id,
+                    season_number: e.season_number,
+                    episode_number: e.episode_number,
+                    title,
+                    monitored: e.monitored,
+                    has_file: e.has_file,
+                    air_date_utc: e.air_date_utc,
+                }
+            })
+            .collect())
+    }
+
+    async fn set_episodes_monitored(&self, episode_ids: &[u64], monitored: bool) -> CoreResult<()> {
+        if episode_ids.is_empty() {
+            return Ok(());
+        }
+        self.put_json(
+            "/api/v3/episode/monitor",
+            &json!({
+                "episodeIds": episode_ids,
+                "monitored": monitored,
+            }),
+        )
+        .await?;
+        Ok(())
+    }
+
     async fn delete_queue_item(&self, queue_id: u64, remove_from_client: bool) -> CoreResult<()> {
+        self.delete_queue_item_with_options(queue_id, remove_from_client, false)
+            .await
+    }
+
+    async fn delete_queue_item_with_options(
+        &self,
+        queue_id: u64,
+        remove_from_client: bool,
+        blocklist: bool,
+    ) -> CoreResult<()> {
         let resp = self
             .http
             .delete(format!(
-                "{}/api/v3/queue/{queue_id}?removeFromClient={remove_from_client}&blocklist=false",
+                "{}/api/v3/queue/{queue_id}?removeFromClient={remove_from_client}&blocklist={blocklist}",
                 self.base_url
             ))
             .header("X-Api-Key", self.key()?)
@@ -639,10 +715,29 @@ impl SonarrClient for ReqwestSonarrClient {
         Ok(list
             .into_iter()
             .filter(|c| matches!(c.status.as_deref().unwrap_or(""), "queued" | "started"))
-            .map(|c| ArrCommand {
-                target_ids: c.body["seriesId"].as_u64().into_iter().collect(),
-                name: c.name.unwrap_or_default(),
-                status: c.status.unwrap_or_default(),
+            .map(|c| {
+                let mut target_ids: Vec<u64> = c.body["seriesId"].as_u64().into_iter().collect();
+                if let Some(arr) = c.body["seriesIds"].as_array() {
+                    for id in arr.iter().filter_map(Value::as_u64) {
+                        if !target_ids.contains(&id) {
+                            target_ids.push(id);
+                        }
+                    }
+                }
+                let episode_ids: Vec<u64> = c.body["episodeIds"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_u64)
+                    .collect();
+                let season_number = c.body["seasonNumber"].as_u64().map(|n| n as u32);
+                ArrCommand {
+                    target_ids,
+                    episode_ids,
+                    season_number,
+                    name: c.name.unwrap_or_default(),
+                    status: c.status.unwrap_or_default(),
+                }
             })
             .collect())
     }
@@ -658,6 +753,60 @@ impl SonarrClient for ReqwestSonarrClient {
         .await?;
         Ok(())
     }
+
+    async fn trigger_season_search(
+        &self,
+        series_id: u64,
+        season_number: u32,
+    ) -> CoreResult<Option<u64>> {
+        let res = self
+            .post_json(
+                "/api/v3/command",
+                &json!({
+                    "name": "SeasonSearch",
+                    "seriesId": series_id,
+                    "seasonNumber": season_number,
+                }),
+            )
+            .await?;
+        Ok(res.get("id").and_then(Value::as_u64))
+    }
+
+    async fn trigger_episode_search(&self, episode_ids: &[u64]) -> CoreResult<Option<u64>> {
+        if episode_ids.is_empty() {
+            return Ok(None);
+        }
+        let res = self
+            .post_json(
+                "/api/v3/command",
+                &json!({
+                    "name": "EpisodeSearch",
+                    "episodeIds": episode_ids,
+                }),
+            )
+            .await?;
+        Ok(res.get("id").and_then(Value::as_u64))
+    }
+
+    async fn command_status(&self, command_id: u64) -> CoreResult<Option<String>> {
+        let raw: RawCommand = self.get_json(&format!("/api/v3/command/{command_id}")).await?;
+        Ok(raw.status)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawEpisode {
+    id: u64,
+    series_id: u64,
+    season_number: u32,
+    episode_number: u32,
+    title: Option<String>,
+    #[serde(default)]
+    monitored: bool,
+    #[serde(default)]
+    has_file: bool,
+    air_date_utc: Option<String>,
 }
 
 #[derive(Deserialize)]

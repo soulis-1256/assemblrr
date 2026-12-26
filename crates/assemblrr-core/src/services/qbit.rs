@@ -345,6 +345,40 @@ struct RawQbitTorrent {
     dlspeed: i64,
     #[serde(default)]
     eta: i64,
+    #[serde(default)]
+    downloaded: i64,
+    #[serde(default)]
+    num_seeds: i64,
+    #[serde(default)]
+    added_on: i64,
+}
+
+#[derive(Deserialize)]
+struct RawQbitTracker {
+    #[serde(default)]
+    url: String,
+}
+
+/// Finds tracker URLs corrupted by invisible zero-width Unicode chars
+/// (e.g. `\u{200b}` injected into tracker announce URLs) whose cleaned
+/// counterpart is not already present on the torrent.
+pub fn find_corrupted_trackers(urls: &[String]) -> Vec<String> {
+    let existing: std::collections::HashSet<&str> = urls.iter().map(String::as_str).collect();
+    let mut cleaned = Vec::new();
+    for raw in urls {
+        let stripped: String = raw
+            .chars()
+            .filter(|c| !matches!(c, '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{feff}'))
+            .collect();
+        if !stripped.is_empty()
+            && stripped != *raw
+            && !existing.contains(stripped.as_str())
+            && !cleaned.contains(&stripped)
+        {
+            cleaned.push(stripped);
+        }
+    }
+    cleaned
 }
 
 #[async_trait]
@@ -409,9 +443,71 @@ impl QbitClient for ReqwestQbitClient {
                     amount_left: t.amount_left.max(0) as u64,
                     dlspeed: t.dlspeed.max(0) as u64,
                     eta,
+                    downloaded: t.downloaded.max(0) as u64,
+                    num_seeds: t.num_seeds.max(0) as u64,
+                    added_on: t.added_on,
                 }
             })
             .collect())
+    }
+
+    async fn list_trackers(&self, hash: &str) -> CoreResult<Vec<String>> {
+        let url = format!("{}/api/v2/torrents/trackers?hash={hash}", self.base_url);
+        let mut resp = self
+            .http
+            .get(&url)
+            .header("Referer", &self.base_url)
+            .send()
+            .await
+            .map_err(|e| CoreError::Upstream {
+                service: "qbittorrent".to_string(),
+                message: e.to_string(),
+            })?;
+        if matches!(resp.status().as_u16(), 401 | 403) {
+            if let Some((u, p)) = &self.credentials {
+                if self.try_login(u, p).await {
+                    resp = self
+                        .http
+                        .get(&url)
+                        .header("Referer", &self.base_url)
+                        .send()
+                        .await
+                        .map_err(|e| CoreError::Upstream {
+                            service: "qbittorrent".to_string(),
+                            message: e.to_string(),
+                        })?;
+                }
+            }
+        }
+        if !resp.status().is_success() {
+            return Ok(vec![]);
+        }
+        let raw: Vec<RawQbitTracker> = resp.json().await.unwrap_or_default();
+        Ok(raw.into_iter().map(|t| t.url).collect())
+    }
+
+    async fn add_trackers_and_reannounce(&self, hash: &str, urls: &[String]) -> CoreResult<()> {
+        if urls.is_empty() {
+            return Ok(());
+        }
+        let joined = urls.join("\n");
+        let _ = self
+            .http
+            .post(format!("{}/api/v2/torrents/addTrackers", self.base_url))
+            .header("Referer", &self.base_url)
+            .header("Origin", &self.base_url)
+            .form(&[("hash", hash), ("urls", joined.as_str())])
+            .send()
+            .await;
+        let _ = self
+            .http
+            .post(format!("{}/api/v2/torrents/reannounce", self.base_url))
+            .header("Referer", &self.base_url)
+            .header("Origin", &self.base_url)
+            .form(&[("hashes", hash)])
+            .send()
+            .await;
+        Ok(())
     }
 }
 
@@ -445,5 +541,19 @@ mod tests {
         let logs = "A temporary password is provided for this session: abc123XYZ\n\
                     A temporary password is provided for this session: final999\n";
         assert_eq!(extract_qbit_temp_password(logs).as_deref(), Some("final999"));
+    }
+
+    #[test]
+    fn detects_zero_width_corrupted_tracker_urls() {
+        let urls = vec![
+            "udp://tracker.example:6969/announ\u{200b}ce".to_string(),
+            "udp://healthy.example:6969/announce".to_string(),
+            "udp://already.fixed:6969/announ\u{200c}ce".to_string(),
+            "udp://already.fixed:6969/announce".to_string(),
+        ];
+        assert_eq!(
+            find_corrupted_trackers(&urls),
+            vec!["udp://tracker.example:6969/announce".to_string()]
+        );
     }
 }

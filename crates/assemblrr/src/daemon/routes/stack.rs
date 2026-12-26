@@ -117,6 +117,19 @@ pub async fn update_indexers(
         let _ = sonarr.check_health().await;
     }
 
+    // Automatically trigger searches for already-pending movies/series when new indexers are added
+    if !result.added.is_empty() {
+        let state_bg = state.clone();
+        tokio::spawn(async move {
+            let (engine, jf_key) = state_bg.request_engine_and_jf_key().await;
+            engine.retry_all_pending().await;
+            for delay in [2u64, 3, 4] {
+                tokio::time::sleep(Duration::from_secs(delay)).await;
+                let _ = engine.poll_and_broadcast(jf_key.as_deref()).await;
+            }
+        });
+    }
+
     Ok(Json(result))
 }
 

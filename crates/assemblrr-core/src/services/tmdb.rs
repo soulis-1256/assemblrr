@@ -299,6 +299,7 @@ impl TmdbClient for ReqwestTmdbClient {
                 name: e.name,
                 overview: e.overview.filter(|s| !s.trim().is_empty()),
                 still_path: e.still_path,
+                air_date: e.air_date.filter(|s| !s.trim().is_empty()),
             })
             .collect())
     }
@@ -468,4 +469,5 @@ struct RawEpisode {
     name: String,
     overview: Option<String>,
     still_path: Option<String>,
+    air_date: Option<String>,
 }

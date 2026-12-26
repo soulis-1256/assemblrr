@@ -126,6 +126,8 @@ pub struct EpisodeInfo {
     pub title: String,
     pub overview: Option<String>,
     pub still_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub air_date: Option<String>,
     pub availability: AvailabilityState,
     pub jellyfin_id: Option<String>,
     pub resume_position_ticks: Option<u64>,
@@ -167,12 +169,20 @@ pub struct TvDetailResponse {
     pub seasons: Vec<SeasonInfo>,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct EpisodeRef {
+    pub season_number: u32,
+    pub episode_number: u32,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CreateRequestPayload {
     pub media_type: MediaType,
     pub tmdb_id: u64,
     #[serde(default)]
     pub seasons: Option<Vec<u32>>,
+    #[serde(default)]
+    pub episodes: Option<Vec<EpisodeRef>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -234,6 +244,23 @@ pub struct DeleteLibraryResponse {
     pub message: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PendingEpisode {
+    pub request_id: String,
+    pub episode_id: u64,
+    pub season_number: u32,
+    pub episode_number: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub air_date: Option<String>,
+    /// "searching" | "blocked" | "unreleased" | "no_releases"
+    pub state: String,
+    pub summary: String,
+    pub searching: bool,
+    pub can_retry_search: bool,
+}
+
 /// Monitored titles with missing files and no current transfer.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PendingRequest {
@@ -243,6 +270,10 @@ pub struct PendingRequest {
     pub tmdb_id: Option<u64>,
     pub tvdb_id: Option<u64>,
     pub seasons: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub episodes: Vec<EpisodeRef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub episode_statuses: Vec<PendingEpisode>,
     pub diagnostics: RequestDiagnostics,
 }
 

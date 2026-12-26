@@ -455,10 +455,20 @@ impl RadarrClient for ReqwestRadarrClient {
     }
 
     async fn delete_queue_item(&self, queue_id: u64, remove_from_client: bool) -> CoreResult<()> {
+        self.delete_queue_item_with_options(queue_id, remove_from_client, false)
+            .await
+    }
+
+    async fn delete_queue_item_with_options(
+        &self,
+        queue_id: u64,
+        remove_from_client: bool,
+        blocklist: bool,
+    ) -> CoreResult<()> {
         let resp = self
             .http
             .delete(format!(
-                "{}/api/v3/queue/{queue_id}?removeFromClient={remove_from_client}&blocklist=false",
+                "{}/api/v3/queue/{queue_id}?removeFromClient={remove_from_client}&blocklist={blocklist}",
                 self.base_url
             ))
             .header("X-Api-Key", self.key()?)
@@ -563,6 +573,8 @@ impl RadarrClient for ReqwestRadarrClient {
                 }
                 ArrCommand {
                     target_ids,
+                    episode_ids: vec![],
+                    season_number: None,
                     name: c.name.unwrap_or_default(),
                     status: c.status.unwrap_or_default(),
                 }

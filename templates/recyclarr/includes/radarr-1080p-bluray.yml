@@ -1,4 +1,4 @@
-# Include: Radarr 1080p profile (guide-backed HD Bluray + WEB)
+# Include: Radarr 1080p profile (guide-backed HD Bluray + WEB with 720p/HDTV fallback)
 
 quality_profiles:
   - trash_id: d1d67249d3890e49bc12e275d989a7e9  # HD Bluray + WEB
@@ -6,3 +6,20 @@ quality_profiles:
     reset_unmatched_scores:
       enabled: true
     min_format_score: -1000
+    upgrade:
+      allowed: true
+      until_quality: Bluray-1080p
+      until_score: 10000
+    qualities:
+      - name: Bluray-1080p
+      - name: WEB 1080p
+        qualities:
+          - WEBDL-1080p
+          - WEBRip-1080p
+      - name: HDTV-1080p
+      - name: Bluray-720p
+      - name: WEB 720p
+        qualities:
+          - WEBDL-720p
+          - WEBRip-720p
+      - name: HDTV-720p
