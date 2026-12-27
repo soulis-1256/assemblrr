@@ -234,6 +234,20 @@ impl ReqwestSeerrClient {
         Ok(())
     }
 
+    /// Triggers Seerr's `download-sync` job so cleared or healed Radarr/Sonarr
+    /// queue entries disappear immediately from Seerr's processing status.
+    pub async fn trigger_download_sync(&self, api_key: &str) -> CoreResult<()> {
+        let req = self
+            .http
+            .post(format!(
+                "{}/api/v1/settings/jobs/download-sync/run",
+                self.base_url
+            ))
+            .header("X-API-Key", api_key);
+        Self::send_sync(req).await?;
+        Ok(())
+    }
+
     /// The Jellyfin scanner discovers additions. Only the availability job
     /// checks previously available items for removals in both Jellyfin and *arr.
     pub async fn reconcile_library(&self, api_key: &str) -> CoreResult<()> {
@@ -247,8 +261,15 @@ impl ReqwestSeerrClient {
             .http
             .post(format!("{settings}/jobs/availability-sync/run"))
             .header("X-API-Key", api_key);
-        let (added, removed) =
-            tokio::join!(Self::send_sync(discover), Self::send_sync(availability));
+        let downloads = self
+            .http
+            .post(format!("{settings}/jobs/download-sync/run"))
+            .header("X-API-Key", api_key);
+        let (added, removed, _) = tokio::join!(
+            Self::send_sync(discover),
+            Self::send_sync(availability),
+            Self::send_sync(downloads),
+        );
         added?;
         removed?;
         Ok(())

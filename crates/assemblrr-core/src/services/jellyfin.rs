@@ -13,6 +13,7 @@ use crate::services::traits::{
     parse_provider_u64, JellyfinAuthSession, JellyfinChapter, JellyfinClient, JellyfinItemDetail,
     JellyfinLibraryItem, JellyfinMediaStream, JellyfinPlaybackReport, JellyfinTrickplayMeta,
 };
+pub use crate::services::traits::LibraryScanStatus;
 
 /// Builds the Jellyfin 12.4+ compliant `Authorization: MediaBrowser ...` header.
 ///
@@ -1053,6 +1054,12 @@ impl JellyfinClient for ReqwestJellyfinClient {
         Ok(true)
     }
 
+    async fn library_scan_status(&self, token: &str) -> CoreResult<Option<LibraryScanStatus>> {
+        Ok(Some(
+            ReqwestJellyfinClient::library_scan_status(self, token).await?,
+        ))
+    }
+
     async fn delete_item(&self, item_id: &str, token: &str) -> CoreResult<()> {
         let resp = self
             .http
@@ -1288,11 +1295,6 @@ struct RawScheduledTask {
 struct ScanResult {
     status: String,
     start_time_utc: String,
-}
-
-pub struct LibraryScanStatus {
-    pub busy: bool,
-    pub completed_start: Option<std::time::SystemTime>,
 }
 
 impl RawScheduledTask {

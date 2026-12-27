@@ -11,7 +11,7 @@ use assemblrr_protocol::{
 use crate::error::CoreResult;
 use crate::requests::{
     compute_percent, episode_has_aired, map_qbit_state, parse_eta_seconds,
-    queue_record_is_importing,
+    queue_record_is_import_blocked, queue_record_is_importing,
 };
 use crate::services::tmdb::{
     tmdb_backdrop_url, tmdb_poster_url, tmdb_profile_url, tmdb_still_url,
@@ -30,6 +30,7 @@ pub struct CatalogEngine {
 }
 
 struct LibrarySnapshot {
+    jf_movies: Vec<JellyfinLibraryItem>,
     jf_movies_by_tmdb: HashMap<u64, JellyfinLibraryItem>,
     jf_series_by_id: HashMap<String, JellyfinLibraryItem>,
     jf_series_by_tmdb: HashMap<u64, JellyfinLibraryItem>,
@@ -60,6 +61,7 @@ impl CatalogEngine {
 
     async fn snapshot(&self, jf_token: Option<&str>) -> LibrarySnapshot {
         let mut snap = LibrarySnapshot {
+            jf_movies: Vec::new(),
             jf_movies_by_tmdb: HashMap::new(),
             jf_series_by_id: HashMap::new(),
             jf_series_by_tmdb: HashMap::new(),
@@ -79,8 +81,9 @@ impl CatalogEngine {
             if let Ok(list) = movies {
                 for m in list {
                     if let Some(tmdb) = m.tmdb_id {
-                        snap.jf_movies_by_tmdb.insert(tmdb, m);
+                        snap.jf_movies_by_tmdb.insert(tmdb, m.clone());
                     }
+                    snap.jf_movies.push(m);
                 }
             }
             if let Ok(list) = series {
@@ -124,6 +127,14 @@ impl CatalogEngine {
             let (series, queue) = tokio::join!(sonarr.list_series(), sonarr.get_queue());
             if let Ok(list) = series {
                 for s in list {
+                    // Backfill TMDB index for Jellyfin series that only carry a TVDB ProviderId.
+                    if let Some(tmdb) = s.tmdb_id {
+                        if !snap.jf_series_by_tmdb.contains_key(&tmdb) {
+                            if let Some(jf_s) = snap.jf_series_by_tvdb.get(&s.tvdb_id).cloned() {
+                                snap.jf_series_by_tmdb.insert(tmdb, jf_s);
+                            }
+                        }
+                    }
                     snap.sonarr_series_by_tvdb.insert(s.tvdb_id, s);
                 }
             }
@@ -216,14 +227,14 @@ impl CatalogEngine {
 
         // 2. Local Library row (surfaces immediately playable Jellyfin items even before searching)
         let mut library_items: Vec<CatalogItem> = Vec::new();
-        for m in snap.jf_movies_by_tmdb.values() {
+        for m in &snap.jf_movies {
             library_items.push(jellyfin_item_to_catalog_item(
                 m,
                 self.jellyfin.base_url(),
                 Some(&snap),
             ));
         }
-        for s in snap.jf_series_by_tmdb.values() {
+        for s in snap.jf_series_by_id.values() {
             library_items.push(jellyfin_item_to_catalog_item(
                 s,
                 self.jellyfin.base_url(),
@@ -1109,13 +1120,14 @@ pub fn queue_to_progress(
     rec: &ArrQueueRecord,
     qbit_by_hash: &HashMap<String, QbitTorrentInfo>,
 ) -> DownloadProgress {
+    let arr_blocked = queue_record_is_import_blocked(rec);
     let arr_importing = queue_record_is_importing(rec);
     let live_t = rec
         .download_id
         .as_deref()
         .and_then(|id| qbit_by_hash.get(&id.to_ascii_lowercase()));
 
-    if let (Some(t), false) = (live_t, arr_importing) {
+    if let (Some(t), false, false) = (live_t, arr_importing, arr_blocked) {
         return DownloadProgress {
             request_id: format!("{service}:{}", rec.id),
             percent: ((t.progress.clamp(0.0, 1.0)) * 1000.0).round() / 10.0,
@@ -1129,7 +1141,9 @@ pub fn queue_to_progress(
     }
 
     let pct = compute_percent(rec.size, rec.sizeleft);
-    let status = if arr_importing {
+    let status = if arr_blocked {
+        "import_blocked".to_string()
+    } else if arr_importing {
         "importing".to_string()
     } else if rec.tracked_download_state.as_deref() == Some("downloading")
         && rec.status.eq_ignore_ascii_case("queued")
@@ -1524,6 +1538,8 @@ mod tests {
                 poster_url: None,
                 status: "downloading".into(),
                 tracked_download_state: Some("downloading".into()),
+                tracked_download_status: None,
+                status_messages: vec![],
                 size: 1000.0,
                 sizeleft: 570.0,
                 timeleft: Some("00:02:00".into()),

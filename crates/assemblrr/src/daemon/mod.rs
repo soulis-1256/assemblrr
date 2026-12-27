@@ -228,19 +228,33 @@ fn spawn_background_watchers(state: Arc<AppState>) {
     // Download queue & import-to-Jellyfin watcher
     let dl_state = state.clone();
     tokio::spawn(async move {
-        let mut last_count = 0usize;
+        let mut last_active = false;
         loop {
-            let sleep_secs = if last_count > 0 { 2 } else { 8 };
+            let sleep_secs = if last_active { 2 } else { 8 };
             tokio::time::sleep(Duration::from_secs(sleep_secs)).await;
 
             let (req_engine, jf_key) = dl_state.request_engine_and_jf_key().await;
             match req_engine.poll_and_broadcast(jf_key.as_deref()).await {
                 Ok(items) => {
-                    last_count = items.len();
+                    last_active = !items.is_empty() || req_engine.has_pending_ready().await;
+                    if req_engine.take_seerr_sync_needed().await {
+                        if let Some(cfg) = dl_state.current_config().await.filter(|c| c.installed) {
+                            if let Some(key) = cfg.read_seerr_api_key() {
+                                let seerr_url = cfg.endpoints.seerr_url.clone();
+                                tokio::spawn(async move {
+                                    let seerr =
+                                        assemblrr_core::services::ReqwestSeerrClient::new(&seerr_url);
+                                    if let Err(e) = seerr.reconcile_library(&key).await {
+                                        warn!("Could not reconcile Seerr after download update: {e}");
+                                    }
+                                });
+                            }
+                        }
+                    }
                 }
                 Err(e) => {
                     warn!("background download poll error: {e}");
-                    last_count = 0;
+                    last_active = false;
                 }
             }
         }

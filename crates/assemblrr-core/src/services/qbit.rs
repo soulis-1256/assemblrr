@@ -254,7 +254,11 @@ impl ReqwestQbitClient {
         // 1. Always apply core paths, tun0 VPN kill-switch binding, and Docker subnet whitelist first
         self.apply_core_preferences(vpn_enabled).await?;
         self.ensure_category("movies", "/data/torrents/movies").await?;
+        self.ensure_category("movies-imported", "/data/torrents/movies")
+            .await?;
         self.ensure_category("tv", "/data/torrents/tv").await?;
+        self.ensure_category("tv-imported", "/data/torrents/tv")
+            .await?;
 
         // 2. Apply WebUI username/password (WebAPI first, falling back to PBKDF2 conf injection for <6 char passwords)
         if need_cred_update && !password.is_empty() {
@@ -567,6 +571,98 @@ impl QbitClient for ReqwestQbitClient {
             return Err(CoreError::Upstream {
                 service: "qbittorrent".to_string(),
                 message: format!("torrents/delete HTTP {st}: {text}"),
+            });
+        }
+        Ok(())
+    }
+
+    async fn ensure_category(&self, category: &str, save_path: &str) -> CoreResult<()> {
+        let create_url = format!("{}/api/v2/torrents/createCategory", self.base_url);
+        let edit_url = format!("{}/api/v2/torrents/editCategory", self.base_url);
+        let mut r1 = self
+            .http
+            .post(&create_url)
+            .header("Referer", &self.base_url)
+            .header("Origin", &self.base_url)
+            .form(&[("category", category), ("savePath", save_path)])
+            .send()
+            .await;
+        if matches!(&r1, Ok(r) if matches!(r.status().as_u16(), 401 | 403)) {
+            if let Some((u, p)) = &self.credentials {
+                if self.try_login(u, p).await {
+                    r1 = self
+                        .http
+                        .post(&create_url)
+                        .header("Referer", &self.base_url)
+                        .header("Origin", &self.base_url)
+                        .form(&[("category", category), ("savePath", save_path)])
+                        .send()
+                        .await;
+                }
+            }
+        }
+        if matches!(&r1, Ok(r) if r.status().is_success()) {
+            return Ok(());
+        }
+        let r2 = self
+            .http
+            .post(&edit_url)
+            .header("Referer", &self.base_url)
+            .header("Origin", &self.base_url)
+            .form(&[("category", category), ("savePath", save_path)])
+            .send()
+            .await;
+        if matches!(&r2, Ok(r) if r.status().is_success()) {
+            return Ok(());
+        }
+        Err(CoreError::Upstream {
+            service: "qbittorrent".to_string(),
+            message: format!("failed to configure '{category}' category"),
+        })
+    }
+
+    async fn set_category(&self, hashes: &[String], category: &str) -> CoreResult<()> {
+        if hashes.is_empty() {
+            return Ok(());
+        }
+        let joined = hashes.join("|");
+        let url = format!("{}/api/v2/torrents/setCategory", self.base_url);
+        let mut resp = self
+            .http
+            .post(&url)
+            .header("Referer", &self.base_url)
+            .header("Origin", &self.base_url)
+            .form(&[("hashes", joined.as_str()), ("category", category)])
+            .send()
+            .await
+            .map_err(|e| CoreError::Upstream {
+                service: "qbittorrent".to_string(),
+                message: e.to_string(),
+            })?;
+        if matches!(resp.status().as_u16(), 401 | 403) {
+            if let Some((u, p)) = &self.credentials {
+                if self.try_login(u, p).await {
+                    resp = self
+                        .http
+                        .post(&url)
+                        .header("Referer", &self.base_url)
+                        .header("Origin", &self.base_url)
+                        .form(&[("hashes", joined.as_str()), ("category", category)])
+                        .send()
+                        .await
+                        .map_err(|e| CoreError::Upstream {
+                            service: "qbittorrent".to_string(),
+                            message: e.to_string(),
+                        })?;
+                }
+            }
+        }
+        if !resp.status().is_success() {
+            let st = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(CoreError::Upstream {
+                service: "qbittorrent".to_string(),
+                message: format!("torrents/setCategory HTTP {st}: {text}"),
             });
         }
         Ok(())

@@ -21,6 +21,9 @@ use crate::services::{
 
 const MAX_EPISODE_SEARCH_BATCH: usize = 25;
 const DEFAULT_STALLED_GRAB_SECS: i64 = 120;
+const PENDING_READY_TIMEOUT: Duration = Duration::from_secs(60);
+const MOVIES_IMPORTED_CATEGORY: &str = "movies-imported";
+const TV_IMPORTED_CATEGORY: &str = "tv-imported";
 
 fn now_unix_secs() -> i64 {
     SystemTime::now()
@@ -117,8 +120,11 @@ pub struct RequestEngine {
 struct QueueTracker {
     prev_bytes_left: HashMap<String, (u64, Instant)>,
     active_ids: HashMap<String, TrackedDownload>,
+    pending_ready: Vec<PendingReady>,
     sanitized_hashes: HashSet<String>,
     failed_over_hashes: HashSet<String>,
+    healed_blocked_keys: HashSet<String>,
+    seerr_sync_needed: bool,
 }
 
 #[derive(Clone)]
@@ -126,6 +132,73 @@ struct TrackedDownload {
     media_type: MediaType,
     tmdb_id: Option<u64>,
     tvdb_id: Option<u64>,
+    title: String,
+    media_title: Option<String>,
+    year: Option<u16>,
+    poster_url: Option<String>,
+    size_bytes: u64,
+}
+
+#[derive(Clone)]
+struct PendingReady {
+    media_type: MediaType,
+    tmdb_id: Option<u64>,
+    tvdb_id: Option<u64>,
+    title: String,
+    media_title: Option<String>,
+    year: Option<u16>,
+    poster_url: Option<String>,
+    size_bytes: u64,
+    completed_at: Instant,
+    scan_start_before: Option<SystemTime>,
+    already_in_jf: bool,
+    jf_episode_count_before: Option<usize>,
+    saw_scan_busy: bool,
+    retried_refresh: bool,
+}
+
+impl PendingReady {
+    fn same_title(&self, media_type: MediaType, tmdb_id: Option<u64>, tvdb_id: Option<u64>) -> bool {
+        if self.media_type != media_type {
+            return false;
+        }
+        (self.tmdb_id.is_some() && self.tmdb_id == tmdb_id)
+            || (self.tvdb_id.is_some() && self.tvdb_id == tvdb_id)
+    }
+
+    fn to_download_item(&self) -> DownloadItem {
+        let kind = match self.media_type {
+            MediaType::Movie => "movie",
+            MediaType::Tv => "tv",
+        };
+        let id = self.tmdb_id.or(self.tvdb_id).unwrap_or(0);
+        let arr_service = match self.media_type {
+            MediaType::Movie => "radarr",
+            MediaType::Tv => "sonarr",
+        };
+        DownloadItem {
+            request_id: format!("importing:{kind}:{id}"),
+            arr_service: arr_service.to_string(),
+            arr_queue_id: 0,
+            media_type: self.media_type,
+            tmdb_id: self.tmdb_id,
+            tvdb_id: self.tvdb_id,
+            title: self
+                .media_title
+                .clone()
+                .unwrap_or_else(|| self.title.clone()),
+            media_title: self.media_title.clone(),
+            year: self.year,
+            poster_url: self.poster_url.clone(),
+            release_title: self.title.clone(),
+            status: "importing".to_string(),
+            percent: 100.0,
+            size_bytes: self.size_bytes,
+            size_left_bytes: 0,
+            speed_bytes_per_sec: None,
+            eta_seconds: None,
+        }
+    }
 }
 
 impl RequestEngine {
@@ -1267,6 +1340,11 @@ impl RequestEngine {
             }
         }
         let title = label.ok_or_else(missing)?;
+        self.tracker
+            .lock()
+            .await
+            .pending_ready
+            .retain(|p| !(p.media_type == media_type && p.tmdb_id == Some(tmdb_id)));
         Ok(DeleteLibraryResponse {
             media_type,
             tmdb_id,
@@ -1282,8 +1360,20 @@ impl RequestEngine {
         }
     }
 
+    pub async fn has_pending_ready(&self) -> bool {
+        !self.tracker.lock().await.pending_ready.is_empty()
+    }
+
+    pub async fn take_seerr_sync_needed(&self) -> bool {
+        let mut tracker = self.tracker.lock().await;
+        std::mem::take(&mut tracker.seerr_sync_needed)
+    }
+
     pub async fn list_downloads(&self) -> CoreResult<DownloadsResponse> {
-        Ok(self.download_snapshot().await.0)
+        let (mut resp, _, _) = self.download_snapshot().await;
+        let tracker = self.tracker.lock().await;
+        append_pending_ready_items(&mut resp.downloads, &tracker.pending_ready);
+        Ok(resp)
     }
 
     // A failed queue read is not evidence that a transfer finished.
@@ -1378,17 +1468,21 @@ impl RequestEngine {
         Ok(limits)
     }
 
-    /// Polls active downloads once, heals zero-width tracker URLs and stalled 0% grabs,
-    /// publishes `download.progress`, and when a previously active download finishes importing,
-    /// triggers a safe Jellyfin library scan and emits `media.ready`.
+    /// Polls active downloads once, heals zero-width tracker URLs, stalled 0% grabs,
+    /// and redundant already-imported `importBlocked` queue items, publishes
+    /// `download.progress`, and waits for Jellyfin's library scan to index newly
+    /// imported titles before emitting `media.ready`.
     pub async fn poll_and_broadcast(&self, jf_api_key: Option<&str>) -> CoreResult<Vec<DownloadItem>> {
-        self.heal_active_torrents().await;
-        let (resp, radarr_ok, sonarr_ok) = self.download_snapshot().await;
+        let healed = self.heal_active_torrents().await;
+        let (mut resp, radarr_ok, sonarr_ok) = self.download_snapshot().await;
         let current_ids: HashSet<String> =
             resp.downloads.iter().map(|d| d.request_id.clone()).collect();
 
         let completed: Vec<TrackedDownload> = {
             let mut tracker = self.tracker.lock().await;
+            if healed {
+                tracker.seerr_sync_needed = true;
+            }
             let mut finished = Vec::new();
             tracker.active_ids.retain(|id, info| {
                 let queue_read = match info.media_type {
@@ -1403,77 +1497,317 @@ impl RequestEngine {
                 }
             });
             for d in &resp.downloads {
+                if d.status.eq_ignore_ascii_case("import_blocked") {
+                    tracker.active_ids.remove(&d.request_id);
+                    continue;
+                }
                 tracker.active_ids.insert(
                     d.request_id.clone(),
                     TrackedDownload {
                         media_type: d.media_type,
                         tmdb_id: d.tmdb_id,
                         tvdb_id: d.tvdb_id,
+                        title: d.title.clone(),
+                        media_title: d.media_title.clone(),
+                        year: d.year,
+                        poster_url: d.poster_url.clone(),
+                        size_bytes: d.size_bytes,
                     },
                 );
             }
             finished
         };
 
-        self.events.publish(WsEvent::DownloadProgress {
-            downloads: resp.downloads.clone(),
-        });
+        let mut ready_events: Vec<WsEvent> = Vec::new();
 
-        if !completed.is_empty() {
-            if let Some(tok) = jf_api_key {
-                let _ = self.jellyfin.trigger_library_refresh_safe(tok).await;
+        if let Some(tok) = jf_api_key {
+            if !completed.is_empty() {
+                let has_movie = completed.iter().any(|c| c.media_type == MediaType::Movie);
+                let has_tv = completed.iter().any(|c| c.media_type == MediaType::Tv);
+                let (radarr_movies, sonarr_series, scan_before, jf_movies, jf_series) = tokio::join!(
+                    async {
+                        if has_movie {
+                            match &self.radarr {
+                                Some(r) => r.list_movies().await.unwrap_or_default(),
+                                None => Vec::new(),
+                            }
+                        } else {
+                            Vec::new()
+                        }
+                    },
+                    async {
+                        if has_tv {
+                            match &self.sonarr {
+                                Some(s) => s.list_series().await.unwrap_or_default(),
+                                None => Vec::new(),
+                            }
+                        } else {
+                            Vec::new()
+                        }
+                    },
+                    async {
+                        self.jellyfin
+                            .library_scan_status(tok)
+                            .await
+                            .ok()
+                            .flatten()
+                    },
+                    async {
+                        if has_movie {
+                            self.jellyfin.list_movies(tok).await.unwrap_or_default()
+                        } else {
+                            Vec::new()
+                        }
+                    },
+                    async {
+                        if has_tv {
+                            self.jellyfin.list_series(tok).await.unwrap_or_default()
+                        } else {
+                            Vec::new()
+                        }
+                    },
+                );
 
-                // Match newly imported items against Jellyfin library
-                let jf_movies = self.jellyfin.list_movies(tok).await.unwrap_or_default();
-                let jf_series = self.jellyfin.list_series(tok).await.unwrap_or_default();
+                let scan_start_before = scan_before.as_ref().and_then(|s| s.completed_start);
+                let saw_busy_now = scan_before.as_ref().is_some_and(|s| s.busy);
+                let mut added_any = false;
 
                 for item in completed {
-                    match item.media_type {
+                    let (confirmed, already_in_jf, jf_episode_count_before) = match item.media_type
+                    {
                         MediaType::Movie => {
-                            if let Some(tmdb) = item.tmdb_id {
-                                if let Some(found) =
-                                    jf_movies.iter().find(|m| m.tmdb_id == Some(tmdb))
-                                {
-                                    self.events.publish(WsEvent::MediaReady {
-                                        media_type: MediaType::Movie,
-                                        tmdb_id: tmdb,
-                                        jellyfin_id: found.id.clone(),
-                                        title: found.name.clone(),
-                                    });
+                            let jf_found = item.tmdb_id.and_then(|tmdb| {
+                                jf_movies.iter().find(|m| m.tmdb_id == Some(tmdb))
+                            });
+                            let arr_has_file = item.tmdb_id.is_some_and(|tmdb| {
+                                radarr_movies
+                                    .iter()
+                                    .any(|m| m.tmdb_id == tmdb && m.has_file)
+                            });
+                            (arr_has_file || jf_found.is_some(), jf_found.is_some(), None)
+                        }
+                        MediaType::Tv => {
+                            let jf_found = jf_series.iter().find(|s| {
+                                (item.tvdb_id.is_some() && s.tvdb_id == item.tvdb_id)
+                                    || (item.tmdb_id.is_some() && s.tmdb_id == item.tmdb_id)
+                            });
+                            let arr_has_file = sonarr_series.iter().any(|s| {
+                                ((item.tvdb_id.is_some() && Some(s.tvdb_id) == item.tvdb_id)
+                                    || (item.tmdb_id.is_some() && s.tmdb_id == item.tmdb_id))
+                                    && s.seasons.iter().any(|ss| ss.episode_file_count > 0)
+                            });
+                            let ep_count = if let Some(series) = jf_found {
+                                self.jellyfin
+                                    .list_series_episodes(&series.id, None, tok)
+                                    .await
+                                    .ok()
+                                    .map(|eps| eps.len())
+                            } else {
+                                None
+                            };
+                            (
+                                arr_has_file || jf_found.is_some(),
+                                jf_found.is_some(),
+                                ep_count,
+                            )
+                        }
+                    };
+
+                    if !confirmed {
+                        continue;
+                    }
+
+                    let mut tracker = self.tracker.lock().await;
+                    tracker
+                        .pending_ready
+                        .retain(|p| !p.same_title(item.media_type, item.tmdb_id, item.tvdb_id));
+                    tracker.pending_ready.push(PendingReady {
+                        media_type: item.media_type,
+                        tmdb_id: item.tmdb_id,
+                        tvdb_id: item.tvdb_id,
+                        title: item.title,
+                        media_title: item.media_title,
+                        year: item.year,
+                        poster_url: item.poster_url,
+                        size_bytes: item.size_bytes,
+                        completed_at: Instant::now(),
+                        scan_start_before,
+                        already_in_jf,
+                        jf_episode_count_before,
+                        saw_scan_busy: saw_busy_now,
+                        retried_refresh: false,
+                    });
+                    added_any = true;
+                }
+
+                if added_any {
+                    let _ = self.jellyfin.trigger_library_refresh_safe(tok).await;
+                }
+            }
+
+            let pending_snapshot: Vec<PendingReady> = {
+                let mut tracker = self.tracker.lock().await;
+                tracker
+                    .pending_ready
+                    .retain(|p| p.completed_at.elapsed() < PENDING_READY_TIMEOUT);
+                tracker.pending_ready.clone()
+            };
+
+            if !pending_snapshot.is_empty() {
+                let scan_status = self
+                    .jellyfin
+                    .library_scan_status(tok)
+                    .await
+                    .ok()
+                    .flatten();
+
+                if scan_status.as_ref().is_some_and(|s| s.busy) {
+                    let mut tracker = self.tracker.lock().await;
+                    for p in &mut tracker.pending_ready {
+                        p.saw_scan_busy = true;
+                    }
+                } else {
+                    let need_movies = pending_snapshot
+                        .iter()
+                        .any(|p| p.media_type == MediaType::Movie);
+                    let need_tv = pending_snapshot
+                        .iter()
+                        .any(|p| p.media_type == MediaType::Tv);
+                    let (jf_movies, jf_series) = tokio::join!(
+                        async {
+                            if need_movies {
+                                self.jellyfin.list_movies(tok).await.unwrap_or_default()
+                            } else {
+                                Vec::new()
+                            }
+                        },
+                        async {
+                            if need_tv {
+                                self.jellyfin.list_series(tok).await.unwrap_or_default()
+                            } else {
+                                Vec::new()
+                            }
+                        },
+                    );
+
+                    let current_scan_start = scan_status.as_ref().and_then(|s| s.completed_start);
+                    let mut resolved_indices: Vec<usize> = Vec::new();
+                    let mut retry_indices: Vec<usize> = Vec::new();
+
+                    for (idx, entry) in pending_snapshot.iter().enumerate() {
+                        let scan_done = scan_status.is_none()
+                            || entry.saw_scan_busy
+                            || match (current_scan_start, entry.scan_start_before) {
+                                (Some(now_s), Some(prev_s)) => now_s > prev_s,
+                                (Some(_), None) => true,
+                                _ => false,
+                            };
+
+                        match entry.media_type {
+                            MediaType::Movie => {
+                                if let Some(tmdb) = entry.tmdb_id {
+                                    if let Some(found) =
+                                        jf_movies.iter().find(|m| m.tmdb_id == Some(tmdb))
+                                    {
+                                        if !entry.already_in_jf || scan_done {
+                                            ready_events.push(WsEvent::MediaReady {
+                                                media_type: MediaType::Movie,
+                                                tmdb_id: tmdb,
+                                                jellyfin_id: found.id.clone(),
+                                                title: found.name.clone(),
+                                            });
+                                            resolved_indices.push(idx);
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
+                            MediaType::Tv => {
+                                if let Some(found) = jf_series.iter().find(|s| {
+                                    (entry.tvdb_id.is_some() && s.tvdb_id == entry.tvdb_id)
+                                        || (entry.tmdb_id.is_some() && s.tmdb_id == entry.tmdb_id)
+                                }) {
+                                    let ready = if !entry.already_in_jf || scan_done {
+                                        true
+                                    } else if let Some(before) = entry.jf_episode_count_before {
+                                        self.jellyfin
+                                            .list_series_episodes(&found.id, None, tok)
+                                            .await
+                                            .ok()
+                                            .is_some_and(|eps| eps.len() > before)
+                                    } else {
+                                        false
+                                    };
+                                    if ready {
+                                        ready_events.push(WsEvent::MediaReady {
+                                            media_type: MediaType::Tv,
+                                            tmdb_id: found.tmdb_id.or(entry.tmdb_id).unwrap_or(0),
+                                            jellyfin_id: found.id.clone(),
+                                            title: found.name.clone(),
+                                        });
+                                        resolved_indices.push(idx);
+                                        continue;
+                                    }
                                 }
                             }
                         }
-                        MediaType::Tv => {
-                            if let Some(found) = jf_series.iter().find(|s| {
-                                (item.tvdb_id.is_some() && s.tvdb_id == item.tvdb_id)
-                                    || (item.tmdb_id.is_some() && s.tmdb_id == item.tmdb_id)
+
+                        if scan_done
+                            && !entry.retried_refresh
+                            && entry.completed_at.elapsed() >= Duration::from_secs(3)
+                        {
+                            retry_indices.push(idx);
+                        }
+                    }
+
+                    if !retry_indices.is_empty() {
+                        let _ = self.jellyfin.trigger_library_refresh_safe(tok).await;
+                    }
+
+                    let mut tracker = self.tracker.lock().await;
+                    if !ready_events.is_empty() {
+                        tracker.seerr_sync_needed = true;
+                    }
+                    for &idx in &retry_indices {
+                        if let Some(target) = pending_snapshot.get(idx) {
+                            if let Some(p) = tracker.pending_ready.iter_mut().find(|p| {
+                                p.same_title(target.media_type, target.tmdb_id, target.tvdb_id)
                             }) {
-                                self.events.publish(WsEvent::MediaReady {
-                                    media_type: MediaType::Tv,
-                                    tmdb_id: found.tmdb_id.or(item.tmdb_id).unwrap_or(0),
-                                    jellyfin_id: found.id.clone(),
-                                    title: found.name.clone(),
-                                });
+                                p.retried_refresh = true;
+                                p.saw_scan_busy = false;
+                                p.scan_start_before = current_scan_start;
                             }
+                        }
+                    }
+                    for &idx in &resolved_indices {
+                        if let Some(target) = pending_snapshot.get(idx) {
+                            tracker.pending_ready.retain(|p| {
+                                !p.same_title(target.media_type, target.tmdb_id, target.tvdb_id)
+                            });
                         }
                     }
                 }
             }
         }
 
+        {
+            let tracker = self.tracker.lock().await;
+            append_pending_ready_items(&mut resp.downloads, &tracker.pending_ready);
+        }
+
+        self.events.publish(WsEvent::DownloadProgress {
+            downloads: resp.downloads.clone(),
+        });
+
+        for ev in ready_events {
+            self.events.publish(ev);
+        }
+
         Ok(resp.downloads)
     }
 
-    async fn heal_active_torrents(&self) {
-        let Some(qbit) = &self.qbit else {
-            return;
-        };
-        let Ok(torrents) = qbit.list_torrents().await else {
-            return;
-        };
-        if torrents.is_empty() {
-            return;
-        }
+    async fn heal_active_torrents(&self) -> bool {
+        let mut healed_any = false;
 
         let (radarr_q, sonarr_q) = tokio::join!(
             async {
@@ -1490,10 +1824,214 @@ impl RequestEngine {
             },
         );
 
+        // 0. Clear live healed_blocked_keys for queue entries that are already gone
+        {
+            let live_keys: HashSet<String> = radarr_q
+                .iter()
+                .map(|r| format!("radarr:{}", r.id))
+                .chain(sonarr_q.iter().map(|r| format!("sonarr:{}", r.id)))
+                .collect();
+            self.tracker
+                .lock()
+                .await
+                .healed_blocked_keys
+                .retain(|k| live_keys.contains(k));
+        }
+
+        // 1. Heal redundant already-imported `importBlocked` queue items (e.g. an older or
+        //    already-imported torrent re-discovered in the active qBittorrent category after a
+        //    stack restart, leaving Seerr stuck in "Processing" and Naelu stuck in "Importing"
+        //    even though the movie/episode already has an equal or better file on disk).
+        if let Some(radarr) = &self.radarr {
+            let blocked: Vec<&ArrQueueRecord> = radarr_q
+                .iter()
+                .filter(|r| {
+                    queue_record_is_import_blocked(r)
+                        && r.status.eq_ignore_ascii_case("completed")
+                        && r.sizeleft <= 0.0
+                        && is_redundant_already_imported_rejection(&r.status_messages)
+                })
+                .collect();
+            if !blocked.is_empty() {
+                if let Ok(movies) = radarr.list_movies().await {
+                    let mut refreshed = false;
+                    for rec in blocked {
+                        let has_file = movies.iter().any(|m| {
+                            m.has_file
+                                && (rec.movie_id == Some(m.id)
+                                    || rec.tmdb_id == Some(m.tmdb_id))
+                        });
+                        if !has_file {
+                            continue;
+                        }
+                        let key = format!("radarr:{}", rec.id);
+                        if !self
+                            .tracker
+                            .lock()
+                            .await
+                            .healed_blocked_keys
+                            .insert(key.clone())
+                        {
+                            continue;
+                        }
+                        warn!(
+                            "Clearing redundant importBlocked Radarr queue item '{}' (queue id {}); movie already has an equal or better file on disk",
+                            rec.title, rec.id
+                        );
+                        if let (Some(qbit), Some(dl_id)) = (&self.qbit, rec.download_id.as_deref())
+                        {
+                            let hash = dl_id.trim().to_ascii_lowercase();
+                            if !hash.is_empty() {
+                                let _ = qbit
+                                    .ensure_category(
+                                        MOVIES_IMPORTED_CATEGORY,
+                                        "/data/torrents/movies",
+                                    )
+                                    .await;
+                                let _ = qbit
+                                    .set_category(&[hash], MOVIES_IMPORTED_CATEGORY)
+                                    .await;
+                            }
+                        }
+                        let _ = radarr
+                            .delete_queue_item_with_options(rec.id, false, false)
+                            .await;
+                        self.tracker.lock().await.active_ids.remove(&key);
+                        refreshed = true;
+                        healed_any = true;
+                    }
+                    if refreshed {
+                        let _ = radarr.refresh_monitored_downloads().await;
+                    }
+                }
+            }
+        }
+
+        if let Some(sonarr) = &self.sonarr {
+            let blocked: Vec<&ArrQueueRecord> = sonarr_q
+                .iter()
+                .filter(|r| {
+                    queue_record_is_import_blocked(r)
+                        && r.status.eq_ignore_ascii_case("completed")
+                        && r.sizeleft <= 0.0
+                        && is_redundant_already_imported_rejection(&r.status_messages)
+                })
+                .collect();
+            if !blocked.is_empty() {
+                let mut episodes_by_series: HashMap<u64, Vec<SonarrEpisode>> = HashMap::new();
+                let mut series_cache: Option<Vec<crate::services::SonarrSeries>> = None;
+                let mut processed_hashes: HashSet<String> = HashSet::new();
+                let mut refreshed = false;
+
+                for rec in blocked {
+                    let Some(series_id) = rec.series_id else {
+                        continue;
+                    };
+                    let dl_hash = rec
+                        .download_id
+                        .as_deref()
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .filter(|s| !s.is_empty());
+                    if let Some(ref h) = dl_hash {
+                        if !processed_hashes.insert(h.clone()) {
+                            continue;
+                        }
+                    }
+
+                    let group: Vec<&ArrQueueRecord> = if let Some(ref h) = dl_hash {
+                        sonarr_q
+                            .iter()
+                            .filter(|q| {
+                                q.download_id
+                                    .as_deref()
+                                    .is_some_and(|d| d.trim().eq_ignore_ascii_case(h))
+                            })
+                            .collect()
+                    } else {
+                        vec![rec]
+                    };
+
+                    if !group.iter().all(|q| {
+                        queue_record_is_import_blocked(q)
+                            && q.status.eq_ignore_ascii_case("completed")
+                            && q.sizeleft <= 0.0
+                            && is_redundant_already_imported_rejection(&q.status_messages)
+                    }) {
+                        continue;
+                    }
+
+                    let eps = if let Some(cached) = episodes_by_series.get(&series_id) {
+                        cached
+                    } else {
+                        let fetched = sonarr.list_episodes(series_id).await.unwrap_or_default();
+                        episodes_by_series.insert(series_id, fetched);
+                        episodes_by_series.get(&series_id).unwrap()
+                    };
+
+                    let all_have_files = if group.iter().any(|q| q.episode_id.is_some()) {
+                        group.iter().all(|q| {
+                            q.episode_id
+                                .is_some_and(|eid| eps.iter().any(|e| e.id == eid && e.has_file))
+                        })
+                    } else {
+                        if series_cache.is_none() {
+                            series_cache = Some(sonarr.list_series().await.unwrap_or_default());
+                        }
+                        series_cache.as_ref().is_some_and(|list| {
+                            list.iter().any(|s| {
+                                s.id == series_id
+                                    && s.seasons.iter().any(|ss| ss.episode_file_count > 0)
+                            })
+                        })
+                    };
+                    if !all_have_files {
+                        continue;
+                    }
+
+                    let ids: Vec<u64> = group.iter().map(|q| q.id).collect();
+                    let any_new = {
+                        let mut tracker = self.tracker.lock().await;
+                        ids.iter()
+                            .any(|id| tracker.healed_blocked_keys.insert(format!("sonarr:{id}")))
+                    };
+                    if !any_new {
+                        continue;
+                    }
+                    warn!(
+                        "Clearing redundant importBlocked Sonarr queue item(s) {:?} for '{}'; episode(s) already have an equal or better file on disk",
+                        ids, rec.title
+                    );
+                    if let (Some(qbit), Some(h)) = (&self.qbit, dl_hash) {
+                        let _ = qbit
+                            .ensure_category(TV_IMPORTED_CATEGORY, "/data/torrents/tv")
+                            .await;
+                        let _ = qbit.set_category(&[h], TV_IMPORTED_CATEGORY).await;
+                    }
+                    let _ = sonarr.delete_queue_items_bulk(&ids, false, false).await;
+                    self.forget_transfers("sonarr", &ids).await;
+                    refreshed = true;
+                    healed_any = true;
+                }
+                if refreshed {
+                    let _ = sonarr.refresh_monitored_downloads().await;
+                }
+            }
+        }
+
+        let Some(qbit) = &self.qbit else {
+            return healed_any;
+        };
+        let Ok(torrents) = qbit.list_torrents().await else {
+            return healed_any;
+        };
+        if torrents.is_empty() {
+            return healed_any;
+        }
+
         let now_unix = now_unix_secs();
         let threshold = stalled_grab_threshold_secs();
 
-        // 1. Repair zero-width obfuscated tracker URLs once per active torrent hash
+        // 2. Repair zero-width obfuscated tracker URLs once per active torrent hash
         let hashes_to_check: Vec<String> = {
             let mut tracker = self.tracker.lock().await;
             let live_hashes: HashSet<String> =
@@ -1523,7 +2061,7 @@ impl RequestEngine {
             }
         }
 
-        // 2. Auto-failover 0%-progress / 0-seed stalled grabs: blocklist + trigger replacement search
+        // 3. Auto-failover 0%-progress / 0-seed stalled grabs: blocklist + trigger replacement search
         let qbit_by_hash: HashMap<String, &QbitTorrentInfo> = torrents
             .iter()
             .map(|t| (t.hash.to_ascii_lowercase(), t))
@@ -1622,6 +2160,21 @@ impl RequestEngine {
                 }
             }
         }
+
+        healed_any
+    }
+}
+
+fn append_pending_ready_items(downloads: &mut Vec<DownloadItem>, pending: &[PendingReady]) {
+    for entry in pending {
+        let overlaps_active = downloads.iter().any(|d| {
+            d.media_type == entry.media_type
+                && ((entry.tmdb_id.is_some() && d.tmdb_id == entry.tmdb_id)
+                    || (entry.tvdb_id.is_some() && d.tvdb_id == entry.tvdb_id))
+        });
+        if !overlaps_active {
+            downloads.push(entry.to_download_item());
+        }
     }
 }
 
@@ -1700,9 +2253,10 @@ fn record_to_download_item(
     now: Instant,
 ) -> DownloadItem {
     let request_id = format!("{service}:{}", rec.id);
+    let arr_blocked = queue_record_is_import_blocked(rec);
     let arr_importing = queue_record_is_importing(rec);
 
-    if let (Some(t), false) = (live_qbit, arr_importing) {
+    if let (Some(t), false, false) = (live_qbit, arr_importing, arr_blocked) {
         let percent = ((t.progress.clamp(0.0, 1.0)) * 1000.0).round() / 10.0;
         let status = map_qbit_state(&t.state).to_string();
         let speed_bytes_per_sec = if t.dlspeed > 0 { Some(t.dlspeed) } else { None };
@@ -1742,7 +2296,9 @@ fn record_to_download_item(
     });
     prev_map.insert(request_id.clone(), (size_left_bytes, now));
 
-    let status = if arr_importing {
+    let status = if arr_blocked {
+        "import_blocked".to_string()
+    } else if arr_importing {
         "importing".to_string()
     } else if rec.tracked_download_state.as_deref() == Some("downloading")
         && rec.status.eq_ignore_ascii_case("queued")
@@ -1781,17 +2337,40 @@ pub fn compute_percent(size: f64, sizeleft: f64) -> f64 {
     ((done / size) * 1000.0).round() / 10.0
 }
 
+pub fn queue_record_is_import_blocked(rec: &ArrQueueRecord) -> bool {
+    let state = rec
+        .tracked_download_state
+        .as_deref()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(state.as_str(), "importblocked" | "importfailed")
+}
+
+pub fn is_redundant_already_imported_rejection(messages: &[String]) -> bool {
+    messages.iter().any(|raw| {
+        let m = raw.to_ascii_lowercase();
+        m.contains("not a custom format upgrade")
+            || m.contains("not an upgrade for existing")
+            || m.contains("do not improve on existing")
+            || m.contains("not a higher quality")
+            || m.contains("same filesize as existing")
+            || m.contains("already been imported")
+            || m.contains("file already exists")
+    })
+}
+
 pub fn queue_record_is_importing(rec: &ArrQueueRecord) -> bool {
+    if queue_record_is_import_blocked(rec) {
+        return false;
+    }
     let state = rec
         .tracked_download_state
         .as_deref()
         .unwrap_or("")
         .to_ascii_lowercase();
     let status = rec.status.to_ascii_lowercase();
-    matches!(
-        state.as_str(),
-        "importpending" | "importing" | "importblocked"
-    ) || (status == "completed" && rec.sizeleft <= 0.0)
+    matches!(state.as_str(), "importpending" | "importing")
+        || (status == "completed" && rec.sizeleft <= 0.0)
 }
 
 /// Parses *arr `timeleft` strings like `"00:12:34"` or `"1.02:03:04"` into seconds.
@@ -2087,6 +2666,8 @@ mod tests {
                 poster_url: Some("https://image.tmdb.org/t/p/w500/dune.jpg".into()),
                 status: "queued".into(),
                 tracked_download_state: Some("downloading".into()),
+                tracked_download_status: None,
+                status_messages: vec![],
                 size: 0.0,
                 sizeleft: 0.0,
                 timeleft: None,
@@ -2145,6 +2726,8 @@ mod tests {
                     poster_url: None,
                     status: "downloading".into(),
                     tracked_download_state: Some("downloading".into()),
+                    tracked_download_status: None,
+                    status_messages: vec![],
                     size: 1000.0,
                     sizeleft: 400.0,
                     timeleft: Some("00:03:00".into()),
@@ -2206,6 +2789,8 @@ mod tests {
                 poster_url: None,
                 status: "downloading".into(),
                 tracked_download_state: Some("downloading".into()),
+                tracked_download_status: None,
+                status_messages: vec![],
                 size: 1000.0,
                 sizeleft: 100.0,
                 timeleft: Some("00:00:10".into()),
@@ -2784,6 +3369,8 @@ mod tests {
             poster_url: None,
             status: "downloading".into(),
             tracked_download_state: Some("downloading".into()),
+            tracked_download_status: None,
+            status_messages: vec![],
             size: 3_000_000_000.0,
             sizeleft: 3_000_000_000.0,
             timeleft: None,
@@ -3044,6 +3631,8 @@ mod tests {
                     poster_url: Some("https://artworks.thetvdb.com/banners/dexter.jpg".into()),
                     status: "downloading".into(),
                     tracked_download_state: Some("downloading".into()),
+                    tracked_download_status: None,
+                    status_messages: vec![],
                     size: 89_800_000_000.0,
                     sizeleft: 89_000_000_000.0,
                     timeleft: None,
@@ -3063,6 +3652,8 @@ mod tests {
                 poster_url: Some("https://artworks.thetvdb.com/banners/dexter.jpg".into()),
                 status: "downloading".into(),
                 tracked_download_state: Some("downloading".into()),
+                tracked_download_status: None,
+                status_messages: vec![],
                 size: 10_600_000_000.0,
                 sizeleft: 10_500_000_000.0,
                 timeleft: None,
@@ -3330,5 +3921,324 @@ mod tests {
         let deleted = qbit.deleted_hashes.lock().await.clone();
         assert!(deleted.contains(&"2222222222222222222222222222222222222222".to_string()));
         assert!(!deleted.contains(&"1111111111111111111111111111111111111111".to_string()));
+    }
+
+    #[tokio::test]
+    async fn poll_waits_for_async_jellyfin_scan_before_emitting_media_ready() {
+        struct AsyncScanJellyfin {
+            scan_busy: AtomicBool,
+            scan_completed_start: Mutex<Option<SystemTime>>,
+            movies: Mutex<Vec<JellyfinLibraryItem>>,
+            refresh_count: std::sync::atomic::AtomicUsize,
+        }
+
+        #[async_trait]
+        impl JellyfinClient for AsyncScanJellyfin {
+            fn base_url(&self) -> &str {
+                "http://127.0.0.1:8096"
+            }
+            async fn authenticate_by_name(&self, _: &str, _: &str) -> CoreResult<JellyfinAuthSession> {
+                unreachable!()
+            }
+            async fn resume_items(&self, _: &str, _: &str) -> CoreResult<Vec<JellyfinLibraryItem>> {
+                Ok(vec![])
+            }
+            async fn next_up_items(&self, _: &str, _: &str) -> CoreResult<Vec<JellyfinLibraryItem>> {
+                Ok(vec![])
+            }
+            async fn list_movies(&self, _: &str) -> CoreResult<Vec<JellyfinLibraryItem>> {
+                Ok(self.movies.lock().await.clone())
+            }
+            async fn list_series(&self, _: &str) -> CoreResult<Vec<JellyfinLibraryItem>> {
+                Ok(vec![])
+            }
+            async fn list_series_episodes(
+                &self,
+                _: &str,
+                _: Option<&str>,
+                _: &str,
+            ) -> CoreResult<Vec<JellyfinLibraryItem>> {
+                Ok(vec![])
+            }
+            async fn get_item_detail(
+                &self,
+                _: &str,
+                _: Option<&str>,
+                _: &str,
+            ) -> CoreResult<JellyfinItemDetail> {
+                unreachable!()
+            }
+            async fn get_media_segments(&self, _: &str, _: &str) -> CoreResult<Vec<MediaSegment>> {
+                Ok(vec![])
+            }
+            async fn report_playback(&self, _: &str, _: &JellyfinPlaybackReport) -> CoreResult<()> {
+                Ok(())
+            }
+            async fn trigger_library_refresh_safe(&self, _: &str) -> CoreResult<bool> {
+                self.refresh_count.fetch_add(1, Ordering::SeqCst);
+                self.scan_busy.store(true, Ordering::SeqCst);
+                Ok(true)
+            }
+            async fn library_scan_status(
+                &self,
+                _: &str,
+            ) -> CoreResult<Option<LibraryScanStatus>> {
+                Ok(Some(LibraryScanStatus {
+                    busy: self.scan_busy.load(Ordering::SeqCst),
+                    completed_start: *self.scan_completed_start.lock().await,
+                }))
+            }
+        }
+
+        let radarr = Arc::new(MockRadarr {
+            has_file: true,
+            queue: Mutex::new(vec![ArrQueueRecord {
+                id: 101,
+                download_id: Some("AABBCCDD".into()),
+                movie_id: Some(9),
+                series_id: None,
+                episode_id: None,
+                tmdb_id: Some(438631),
+                tvdb_id: None,
+                title: "Dune.2021.2160p".into(),
+                media_title: Some("Dune".into()),
+                year: Some(2021),
+                poster_url: None,
+                status: "downloading".into(),
+                tracked_download_state: Some("downloading".into()),
+                tracked_download_status: Some("ok".into()),
+                status_messages: vec![],
+                size: 1000.0,
+                sizeleft: 50.0,
+                timeleft: Some("00:00:05".into()),
+            }]),
+            deleted_queue_ids: Mutex::new(vec![]),
+            deleted_movie_ids: Mutex::new(vec![]),
+        });
+        let jf = Arc::new(AsyncScanJellyfin {
+            scan_busy: AtomicBool::new(false),
+            scan_completed_start: Mutex::new(Some(SystemTime::UNIX_EPOCH + Duration::from_secs(10))),
+            movies: Mutex::new(vec![]),
+            refresh_count: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let bus = EventBus::new(32);
+        let mut rx = bus.subscribe();
+        let engine = RequestEngine::new(
+            Arc::new(MockTmdb),
+            jf.clone(),
+            Some(radarr.clone()),
+            None,
+            None,
+            bus,
+        );
+
+        // Poll 1: actively downloading
+        let dls1 = engine.poll_and_broadcast(Some("jf-tok")).await.unwrap();
+        assert_eq!(dls1.len(), 1);
+        assert_eq!(dls1[0].request_id, "radarr:101");
+
+        // Radarr imports the file and clears its queue, but Jellyfin hasn't finished scanning yet.
+        radarr.queue.lock().await.clear();
+
+        // Poll 2: triggers Jellyfin scan, keeps synthetic importing item, does NOT emit MediaReady yet
+        let dls2 = engine.poll_and_broadcast(Some("jf-tok")).await.unwrap();
+        assert_eq!(jf.refresh_count.load(Ordering::SeqCst), 1);
+        assert!(engine.has_pending_ready().await);
+        assert_eq!(dls2.len(), 1);
+        assert_eq!(dls2[0].request_id, "importing:movie:438631");
+        assert_eq!(dls2[0].status, "importing");
+        while let Ok(ev) = rx.try_recv() {
+            assert!(!matches!(ev, WsEvent::MediaReady { .. }));
+        }
+
+        // Jellyfin finishes scanning and indexes Dune
+        jf.movies.lock().await.push(JellyfinLibraryItem {
+            genres: vec![],
+            id: "jf-dune".into(),
+            item_type: "Movie".into(),
+            name: "Dune".into(),
+            series_name: None,
+            series_id: None,
+            season_number: None,
+            episode_number: None,
+            overview: None,
+            year: Some(2021),
+            tmdb_id: Some(438631),
+            tvdb_id: None,
+            position_ticks: 0,
+            runtime_ticks: 93_000_000_000,
+        });
+        *jf.scan_completed_start.lock().await =
+            Some(SystemTime::UNIX_EPOCH + Duration::from_secs(20));
+        jf.scan_busy.store(false, Ordering::SeqCst);
+
+        // Poll 3: clears synthetic importing item and emits MediaReady
+        let dls3 = engine.poll_and_broadcast(Some("jf-tok")).await.unwrap();
+        assert!(dls3.is_empty());
+        assert!(!engine.has_pending_ready().await);
+        assert!(engine.take_seerr_sync_needed().await);
+        let mut saw_ready = false;
+        while let Ok(ev) = rx.try_recv() {
+            if let WsEvent::MediaReady {
+                media_type,
+                tmdb_id,
+                jellyfin_id,
+                title,
+            } = ev
+            {
+                assert_eq!(media_type, MediaType::Movie);
+                assert_eq!(tmdb_id, 438631);
+                assert_eq!(jellyfin_id, "jf-dune");
+                assert_eq!(title, "Dune");
+                saw_ready = true;
+            }
+        }
+        assert!(saw_ready);
+    }
+
+    #[tokio::test]
+    async fn heals_redundant_import_blocked_radarr_queue_item_without_deleting_files() {
+        struct RecordingQbit {
+            ensured: Mutex<Vec<(String, String)>>,
+            recategorized: Mutex<Vec<(Vec<String>, String)>>,
+            deleted: Mutex<Vec<String>>,
+        }
+        #[async_trait]
+        impl QbitClient for RecordingQbit {
+            async fn list_torrents(&self) -> CoreResult<Vec<QbitTorrentInfo>> {
+                Ok(vec![])
+            }
+            async fn delete_torrents(&self, hashes: &[String], _: bool) -> CoreResult<()> {
+                self.deleted.lock().await.extend(hashes.iter().cloned());
+                Ok(())
+            }
+            async fn ensure_category(&self, category: &str, save_path: &str) -> CoreResult<()> {
+                self.ensured
+                    .lock()
+                    .await
+                    .push((category.to_string(), save_path.to_string()));
+                Ok(())
+            }
+            async fn set_category(&self, hashes: &[String], category: &str) -> CoreResult<()> {
+                self.recategorized
+                    .lock()
+                    .await
+                    .push((hashes.to_vec(), category.to_string()));
+                Ok(())
+            }
+        }
+
+        let radarr = Arc::new(MockRadarr {
+            has_file: true,
+            queue: Mutex::new(vec![ArrQueueRecord {
+                id: 844498984,
+                download_id: Some("E504C0E31A1854F83758E5564575E219FE115E13".into()),
+                movie_id: Some(9),
+                series_id: None,
+                episode_id: None,
+                tmdb_id: Some(438631),
+                tvdb_id: None,
+                title: "Dune (2021) [2160p] [YTS]".into(),
+                media_title: Some("Dune".into()),
+                year: Some(2021),
+                poster_url: None,
+                status: "completed".into(),
+                tracked_download_state: Some("importBlocked".into()),
+                tracked_download_status: Some("warning".into()),
+                status_messages: vec![
+                    "Not a Custom Format upgrade for existing movie file(s). New: [LQ] (0) do not improve on Existing: [DD+, HDR] (3950)".into(),
+                ],
+                size: 8_394_217_618.0,
+                sizeleft: 0.0,
+                timeleft: Some("00:00:00".into()),
+            }]),
+            deleted_queue_ids: Mutex::new(vec![]),
+            deleted_movie_ids: Mutex::new(vec![]),
+        });
+        let qbit = Arc::new(RecordingQbit {
+            ensured: Mutex::new(vec![]),
+            recategorized: Mutex::new(vec![]),
+            deleted: Mutex::new(vec![]),
+        });
+        let bus = EventBus::new(16);
+        let mut rx = bus.subscribe();
+        let engine = RequestEngine::new(
+            Arc::new(MockTmdb),
+            Arc::new(MockJellyfin {
+                refresh_called: AtomicBool::new(false),
+            }),
+            Some(radarr.clone()),
+            None,
+            Some(qbit.clone()),
+            bus,
+        );
+
+        let dls = engine.poll_and_broadcast(Some("jf-tok")).await.unwrap();
+        assert!(dls.is_empty());
+        assert!(engine.take_seerr_sync_needed().await);
+        // Queue entry removed with removeFromClient=false, torrent moved to movies-imported, files untouched
+        assert_eq!(
+            *radarr.deleted_queue_ids.lock().await,
+            vec![(844498984, false)]
+        );
+        assert!(qbit.deleted.lock().await.is_empty());
+        assert_eq!(
+            *qbit.ensured.lock().await,
+            vec![("movies-imported".into(), "/data/torrents/movies".into())]
+        );
+        assert_eq!(
+            *qbit.recategorized.lock().await,
+            vec![(
+                vec!["e504c0e31a1854f83758e5564575e219fe115e13".into()],
+                "movies-imported".into()
+            )]
+        );
+        while let Ok(ev) = rx.try_recv() {
+            assert!(!matches!(ev, WsEvent::MediaReady { .. }));
+        }
+    }
+
+    #[tokio::test]
+    async fn genuine_import_blocked_without_existing_file_is_not_mislabeled_as_importing() {
+        let radarr = Arc::new(MockRadarr {
+            has_file: false,
+            queue: Mutex::new(vec![ArrQueueRecord {
+                id: 900,
+                download_id: Some("DEAD1234".into()),
+                movie_id: Some(9),
+                series_id: None,
+                episode_id: None,
+                tmdb_id: Some(438631),
+                tvdb_id: None,
+                title: "Dune.Bad.Sample".into(),
+                media_title: Some("Dune".into()),
+                year: Some(2021),
+                poster_url: None,
+                status: "completed".into(),
+                tracked_download_state: Some("importBlocked".into()),
+                tracked_download_status: Some("warning".into()),
+                status_messages: vec!["No files found are eligible for import".into()],
+                size: 1000.0,
+                sizeleft: 0.0,
+                timeleft: Some("00:00:00".into()),
+            }]),
+            deleted_queue_ids: Mutex::new(vec![]),
+            deleted_movie_ids: Mutex::new(vec![]),
+        });
+        let engine = RequestEngine::new(
+            Arc::new(MockTmdb),
+            Arc::new(MockJellyfin {
+                refresh_called: AtomicBool::new(false),
+            }),
+            Some(radarr.clone()),
+            None,
+            None,
+            EventBus::default(),
+        );
+
+        let dls = engine.poll_and_broadcast(Some("jf-tok")).await.unwrap();
+        assert_eq!(dls.len(), 1);
+        assert_eq!(dls[0].status, "import_blocked");
+        assert!(radarr.deleted_queue_ids.lock().await.is_empty());
     }
 }

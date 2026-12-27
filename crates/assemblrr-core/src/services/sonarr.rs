@@ -181,6 +181,7 @@ impl ReqwestSonarrClient {
                         {"name": "username", "value": username},
                         {"name": "password", "value": password},
                         {"name": "tvCategory", "value": "tv"},
+                        {"name": "tvImportedCategory", "value": "tv-imported"},
                     ]
                 })
             });
@@ -202,7 +203,7 @@ impl ReqwestSonarrClient {
                         "username" => f["value"] = json!(username),
                         "password" => f["value"] = json!(password),
                         "tvCategory" => f["value"] = json!("tv"),
-                        "tvImportedCategory" => f["value"] = json!(""),
+                        "tvImportedCategory" => f["value"] = json!("tv-imported"),
                         "recentTvPriority" | "olderTvPriority" | "initialState" | "contentLayout" => {
                             f["value"] = json!(0)
                         }
@@ -255,6 +256,7 @@ impl ReqwestSonarrClient {
                         {"name": "urlBase", "value": ""},
                         {"name": "apiKey", "value": sab_api_key},
                         {"name": "tvCategory", "value": "tv"},
+                        {"name": "tvImportedCategory", "value": "tv-imported"},
                     ]
                 })
             });
@@ -505,6 +507,8 @@ impl SonarrClient for ReqwestSonarrClient {
                     .and_then(|s| extract_arr_poster_url(&s.images)),
                 status: r.status.unwrap_or_else(|| "queued".to_string()),
                 tracked_download_state: r.tracked_download_state,
+                tracked_download_status: r.tracked_download_status,
+                status_messages: flatten_status_messages(r.status_messages),
                 size: r.size.unwrap_or(0.0),
                 sizeleft: r.sizeleft.unwrap_or(0.0),
                 timeleft: r.timeleft,
@@ -1021,6 +1025,15 @@ impl SonarrClient for ReqwestSonarrClient {
         }
         Ok(out)
     }
+
+    async fn refresh_monitored_downloads(&self) -> CoreResult<()> {
+        self.post_json(
+            "/api/v3/command",
+            &json!({ "name": "RefreshMonitoredDownloads" }),
+        )
+        .await?;
+        Ok(())
+    }
 }
 
 #[derive(Deserialize)]
@@ -1133,6 +1146,30 @@ struct RawQueueSeries {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct RawStatusMessage {
+    title: Option<String>,
+    #[serde(default)]
+    messages: Vec<String>,
+}
+
+fn flatten_status_messages(items: Vec<RawStatusMessage>) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in items {
+        if let Some(t) = item.title.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+            out.push(t);
+        }
+        for msg in item.messages {
+            let trimmed = msg.trim();
+            if !trimmed.is_empty() {
+                out.push(trimmed.to_string());
+            }
+        }
+    }
+    out
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct RawQueueRecord {
     id: u64,
     download_id: Option<String>,
@@ -1142,6 +1179,9 @@ struct RawQueueRecord {
     title: Option<String>,
     status: Option<String>,
     tracked_download_state: Option<String>,
+    tracked_download_status: Option<String>,
+    #[serde(default)]
+    status_messages: Vec<RawStatusMessage>,
     size: Option<f64>,
     sizeleft: Option<f64>,
     timeleft: Option<String>,

@@ -182,6 +182,12 @@ pub struct JellyfinPlaybackReport {
     pub subtitle_stream_index: Option<i32>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LibraryScanStatus {
+    pub busy: bool,
+    pub completed_start: Option<std::time::SystemTime>,
+}
+
 #[async_trait]
 pub trait JellyfinClient: Send + Sync {
     fn base_url(&self) -> &str;
@@ -222,6 +228,9 @@ pub trait JellyfinClient: Send + Sync {
     async fn report_playback(&self, token: &str, report: &JellyfinPlaybackReport)
         -> CoreResult<()>;
     async fn trigger_library_refresh_safe(&self, token: &str) -> CoreResult<bool>;
+    async fn library_scan_status(&self, _token: &str) -> CoreResult<Option<LibraryScanStatus>> {
+        Ok(None)
+    }
     async fn delete_item(&self, _item_id: &str, _token: &str) -> CoreResult<()> {
         Err(crate::error::CoreError::NotConfigured("Jellyfin deletion is unavailable".into()))
     }
@@ -315,6 +324,8 @@ pub struct ArrQueueRecord {
     pub poster_url: Option<String>,
     pub status: String,
     pub tracked_download_state: Option<String>,
+    pub tracked_download_status: Option<String>,
+    pub status_messages: Vec<String>,
     pub size: f64,
     pub sizeleft: f64,
     pub timeleft: Option<String>,
@@ -345,6 +356,12 @@ pub trait QbitClient: Send + Sync {
         Ok(())
     }
     async fn delete_torrents(&self, _hashes: &[String], _delete_files: bool) -> CoreResult<()> {
+        Ok(())
+    }
+    async fn ensure_category(&self, _category: &str, _save_path: &str) -> CoreResult<()> {
+        Ok(())
+    }
+    async fn set_category(&self, _hashes: &[String], _category: &str) -> CoreResult<()> {
         Ok(())
     }
     async fn get_transfer_limits(&self) -> CoreResult<TransferLimits> {
@@ -442,6 +459,9 @@ pub trait RadarrClient: Send + Sync {
         Ok(())
     }
     async fn trigger_movie_search(&self, _movie_id: u64) -> CoreResult<()> {
+        Ok(())
+    }
+    async fn refresh_monitored_downloads(&self) -> CoreResult<()> {
         Ok(())
     }
 }
@@ -551,6 +571,9 @@ pub trait SonarrClient: Send + Sync {
         _since_unix: i64,
     ) -> CoreResult<Vec<String>> {
         Ok(vec![])
+    }
+    async fn refresh_monitored_downloads(&self) -> CoreResult<()> {
+        Ok(())
     }
 }
 
