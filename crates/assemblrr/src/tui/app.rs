@@ -2779,7 +2779,19 @@ mod tests {
                 app.tab = tab;
                 let screen = terminal.draw(|f| crate::tui::ui::draw(f, &app)).unwrap();
                 let text: String = screen.buffer.content.iter().map(|c| c.symbol()).collect();
-                assert!(text.contains("w:Setup") && text.contains("5:Daemon"));
+                let header: String = screen.buffer.content[w as usize..2 * w as usize]
+                    .iter()
+                    .map(|c| c.symbol())
+                    .collect();
+                let (tabs, shortcut) = header.split_once("w:Setup").unwrap();
+                assert!(tabs.trim_end().ends_with("5:Daemon ◐"), "{header}");
+                assert!(tabs.contains("4:Activity"));
+                if w == 120 {
+                    assert!(tabs.contains(concat!("v", env!("CARGO_PKG_VERSION"))));
+                    assert_eq!(shortcut, " Wizard │");
+                } else {
+                    assert_eq!(shortcut, " │");
+                }
                 if tab == Tab::Stack {
                     assert!(text.contains(" Open ") && text.contains(" Logs ") && text.contains(" Quit"));
                 }

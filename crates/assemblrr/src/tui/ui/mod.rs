@@ -66,67 +66,52 @@ pub fn draw(f: &mut Frame, app: &App) {
 }
 
 fn draw_header(f: &mut Frame, app: &App, area: Rect) {
-    let brand_width = if area.width < 88 { 14 } else { 22 };
-    let cols = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Length(brand_width), Constraint::Min(40)])
-        .split(area);
-
-    let brand_spans = if area.width < 88 {
-        vec![Span::styled(
-            " assemblrr",
-            Style::default()
-                .fg(theme::ACCENT_ALT)
-                .add_modifier(Modifier::BOLD),
-        )]
+    // Reserve room for all five tabs, two unsaved markers and the wizard shortcut.
+    const FULL_NAV_WIDTH: u16 = 80;
+    const VERSION: &str = concat!(" v", env!("CARGO_PKG_VERSION"), " ");
+    let mut brand = Line::from(Span::styled(
+        " assemblrr",
+        Style::default()
+            .fg(theme::ACCENT_ALT)
+            .add_modifier(Modifier::BOLD),
+    ));
+    let version_width = (brand.width() + VERSION.len()) as u16 + 2;
+    let brand_width = if area.width >= version_width + FULL_NAV_WIDTH + 2 {
+        brand.push_span(Span::styled(VERSION, Style::default().fg(theme::MUTED)));
+        version_width
     } else {
-        vec![
-            Span::styled(
-                " assemblrr",
-                Style::default()
-                    .fg(theme::ACCENT_ALT)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                format!(" v{}", env!("CARGO_PKG_VERSION")),
-                Style::default().fg(theme::MUTED),
-            ),
-        ]
+        14
     };
-    let brand = Paragraph::new(Line::from(brand_spans)).block(theme::panel("Console", false));
-    f.render_widget(brand, cols[0]);
+    let [console, nav] =
+        Layout::horizontal([Constraint::Length(brand_width), Constraint::Min(40)]).areas(area);
+    f.render_widget(
+        Paragraph::new(brand).block(theme::panel("Console", false)),
+        console,
+    );
 
+    let (dot, dot_color) = if app.ws_connected {
+        ("●", theme::OK)
+    } else {
+        ("◐", theme::WARN)
+    };
     if matches!(app.mode, Mode::Dashboard) {
         let block = theme::panel("Navigation", false);
-        let inner = block.inner(cols[1]);
-        f.render_widget(block, cols[1]);
+        let inner = block.inner(nav);
+        f.render_widget(block, nav);
 
-        let daemon_dot = if app.ws_connected { "●" } else { "◐" };
-        let daemon_dot_color = if app.ws_connected {
-            theme::OK
-        } else {
-            theme::WARN
-        };
-        let compact = inner.width < 76;
-        let daemon_width = if compact { 12 } else { 14 };
-        let nav_cols = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Min(28), Constraint::Length(daemon_width)])
-            .split(inner);
-
-        let left_tabs = [Tab::Stack, Tab::Settings, Tab::Sources, Tab::Activity];
-        let mut left_spans = Vec::new();
-        for (i, t) in left_tabs.iter().enumerate() {
+        let compact = inner.width < FULL_NAV_WIDTH;
+        let pad = if compact { "" } else { " " };
+        let mut tabs = Line::default();
+        for (i, tab) in Tab::ALL.into_iter().enumerate() {
             if i > 0 {
-                left_spans.push(Span::styled("│", Style::default().fg(theme::MUTED)));
+                tabs.push_span(Span::styled("│", Style::default().fg(theme::MUTED)));
             }
-            let selected = *t == app.tab;
-            let dirty_mark = match t {
+            let dirty_mark = match tab {
                 Tab::Settings if app.settings_form.as_ref().is_some_and(|f| f.is_dirty()) => "*",
                 Tab::Sources if app.sources.has_any_dirty() => "*",
                 _ => "",
             };
-            let style = if selected {
+            let style = if tab == app.tab {
                 Style::default()
                     .fg(theme::ACCENT_ALT)
                     .bg(theme::SURFACE_HL)
@@ -134,54 +119,31 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
             } else {
                 Style::default().fg(theme::SUBTLE)
             };
-            left_spans.push(Span::styled(
-                if compact {
-                    format!("{}:{}{dirty_mark}", i + 1, t.label())
-                } else {
-                    format!(" {}:{}{dirty_mark} ", i + 1, t.label())
-                },
+            let end = if tab == Tab::Daemon { " " } else { pad };
+            tabs.push_span(Span::styled(
+                format!("{pad}{}:{}{dirty_mark}{end}", i + 1, tab.label()),
                 style,
             ));
+            if tab == Tab::Daemon {
+                tabs.push_span(Span::styled(format!("{dot}{pad}"), style.fg(dot_color)));
+            }
         }
-        left_spans.push(Span::styled("│", Style::default().fg(theme::MUTED)));
-        left_spans.push(Span::styled(
-            if compact {
-                "w:Setup"
-            } else {
-                " w:Setup Wizard"
-            },
-            Style::default().fg(theme::ACCENT),
-        ));
-        f.render_widget(Paragraph::new(Line::from(left_spans)), nav_cols[0]);
 
-        let daemon_selected = app.tab == Tab::Daemon;
-        let daemon_style = if daemon_selected {
-            Style::default()
-                .fg(theme::ACCENT_ALT)
-                .bg(theme::SURFACE_HL)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(theme::SUBTLE)
-        };
-        let daemon_dot_style = if daemon_selected {
-            Style::default()
-                .fg(daemon_dot_color)
-                .bg(theme::SURFACE_HL)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(daemon_dot_color)
-        };
-        let daemon_pill = Paragraph::new(Line::from(vec![
-            Span::styled(" 5:Daemon ", daemon_style),
-            Span::styled(format!("{daemon_dot} "), daemon_dot_style),
-        ]));
-        f.render_widget(daemon_pill, nav_cols[1]);
+        let shortcut = Line::from(vec![
+            Span::styled("w:", Style::default().fg(theme::ACCENT_ALT)),
+            Span::styled(
+                if compact { "Setup " } else { "Setup Wizard " },
+                Style::default().fg(theme::SUBTLE),
+            ),
+        ]);
+        let [tab_area, shortcut_area] = Layout::horizontal([
+            Constraint::Min(0),
+            Constraint::Length(shortcut.width() as u16),
+        ])
+        .areas(inner);
+        f.render_widget(tabs, tab_area);
+        f.render_widget(shortcut, shortcut_area);
     } else {
-        let (dot, dot_color) = if app.ws_connected {
-            ("●", theme::OK)
-        } else {
-            ("◐", theme::WARN)
-        };
         let mode_title = match app.mode {
             Mode::SetupWizard => "Guided Setup",
             Mode::ApplyProgress(_) => "Applying Configuration",
@@ -205,7 +167,7 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
             ),
         ]))
         .block(theme::panel("Setup", false));
-        f.render_widget(p, cols[1]);
+        f.render_widget(p, nav);
     }
 }
 
