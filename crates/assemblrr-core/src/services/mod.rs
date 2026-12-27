@@ -20,7 +20,9 @@ pub use sabnzbd::{
     extract_sabnzbd_api_key, read_sabnzbd_api_key, write_sabnzbd_preconf, ReqwestSabnzbdClient,
     UsenetServerParams,
 };
-pub use seerr::{build_seerr_arr_payload, resolve_seerr_profile, ReqwestSeerrClient};
+pub use seerr::{
+    build_seerr_arr_payload, resolve_seerr_profile, ReqwestSeerrClient, ReqwestSeerrMetadataClient,
+};
 pub use sonarr::ReqwestSonarrClient;
 pub use tmdb::ReqwestTmdbClient;
 pub use traits::*;

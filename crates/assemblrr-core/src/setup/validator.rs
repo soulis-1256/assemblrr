@@ -266,7 +266,7 @@ mod tests {
             .insert("media_dir".into(), json!("/data/media"));
         answers
             .values
-            .insert("install_dir".into(), json!("/home/alex/naelu"));
+            .insert("install_dir".into(), json!("/home/alex/assemblrr"));
         answers.values.insert("quality_tier".into(), json!("4k"));
         answers
             .values
@@ -327,7 +327,7 @@ mod tests {
             .insert("media_dir".into(), json!("/home/../etc"));
         answers
             .values
-            .insert("install_dir".into(), json!("/home/u/naelu"));
+            .insert("install_dir".into(), json!("/home/u/assemblrr"));
 
         let q_errs = validate_answers(&schema, &answers, Some("quality"));
         assert_eq!(q_errs.len(), 1);

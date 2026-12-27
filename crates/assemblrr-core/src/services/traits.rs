@@ -223,7 +223,7 @@ pub trait JellyfinClient: Send + Sync {
         -> CoreResult<()>;
     async fn trigger_library_refresh_safe(&self, token: &str) -> CoreResult<bool>;
     async fn delete_item(&self, _item_id: &str, _token: &str) -> CoreResult<()> {
-        Ok(())
+        Err(crate::error::CoreError::NotConfigured("Jellyfin deletion is unavailable".into()))
     }
 }
 

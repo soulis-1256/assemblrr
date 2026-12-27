@@ -1,5 +1,6 @@
 pub mod auth;
 pub mod error;
+mod library;
 pub mod routes;
 pub mod state;
 
@@ -24,7 +25,7 @@ use tower_http::trace::TraceLayer;
 use tracing::{info, warn};
 
 use crate::daemon::auth::{cors_denial_middleware, require_bearer_auth};
-use crate::daemon::state::AppState;
+use crate::daemon::state::{core_services_settling, AppState};
 
 pub fn generate_daemon_token() -> String {
     let mut bytes = [0u8; 32];
@@ -245,16 +246,24 @@ fn spawn_background_watchers(state: Arc<AppState>) {
         }
     });
 
+    tokio::spawn(library::watch(state.clone()));
+
     // Stack container health watcher — only query Docker when at least one
     // WebSocket client is connected so socket-activated docker.service stays
-    // idle while naelu is closed.
+    // idle while clients are closed. Polls faster while containers are starting.
     let stack_state = state;
     tokio::spawn(async move {
         let mut prev_services = Vec::new();
+        let mut prev_issues = Vec::new();
+        let mut was_settling = false;
+        let mut poll_secs = 10u64;
         loop {
-            tokio::time::sleep(Duration::from_secs(10)).await;
+            tokio::time::sleep(Duration::from_secs(poll_secs)).await;
             if !stack_state.events.has_subscribers() {
                 prev_services.clear();
+                prev_issues.clear();
+                was_settling = false;
+                poll_secs = 10;
                 continue;
             }
             let cfg = stack_state.current_config().await;
@@ -264,14 +273,31 @@ fn spawn_background_watchers(state: Arc<AppState>) {
             } else {
                 Vec::new()
             };
-            let status = build_stack_status(cfg.as_ref(), docker_ok, &rows);
-            if status.services != prev_services {
+            let mut status = build_stack_status(cfg.as_ref(), docker_ok, &rows);
+            let any_starting = status.services.iter().any(|s| s.state == "starting");
+            let settling = core_services_settling(&status.services);
+            poll_secs = if any_starting { 3 } else { 10 };
+
+            if docker_ok
+                && cfg.as_ref().is_some_and(|c| c.installed)
+                && status.ready_count > 0
+                && !settling
+            {
+                if was_settling {
+                    stack_state.refresh_arr_health().await;
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
+                status.health_issues = stack_state.collect_arr_health_issues().await;
+            }
+            was_settling = settling;
+
+            if status.services != prev_services || status.health_issues != prev_issues {
                 prev_services = status.services.clone();
-                stack_state
-                    .events
-                    .publish(WsEvent::StackHealth {
-                        services: status.services,
-                    });
+                prev_issues = status.health_issues.clone();
+                stack_state.events.publish(WsEvent::StackHealth {
+                    services: status.services,
+                    health_issues: status.health_issues,
+                });
             }
         }
     });
@@ -552,7 +578,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn protected_routes_enforce_bearer_auth_and_seerr_defaults_false() {
+    async fn protected_routes_enforce_bearer_auth_and_schema_is_unified() {
         let app = test_app();
 
         let unauth = app
@@ -584,7 +610,7 @@ mod tests {
             .find(|f| f.id == "seerr_enabled");
         assert!(
             seerr_field.is_none(),
-            "naelu setup schema should omit seerr_enabled"
+            "seerr is always enabled in the standard stack and should not appear as a toggle"
         );
 
         let cli_authed = app
@@ -600,13 +626,7 @@ mod tests {
             .await
             .unwrap();
         let cli_schema: SetupSchemaResponse = serde_json::from_slice(&bytes).unwrap();
-        let cli_seerr = cli_schema
-            .steps
-            .iter()
-            .flat_map(|s| &s.fields)
-            .find(|f| f.id == "seerr_enabled")
-            .unwrap();
-        assert_eq!(cli_seerr.default_value, Some(serde_json::json!(true)));
+        assert_eq!(schema.steps.len(), cli_schema.steps.len());
     }
 
     #[tokio::test]

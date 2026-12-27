@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::{DownloadItem, MediaType, ServiceStatus};
+use crate::{DownloadItem, MediaType, ServiceStatus, StackHealthIssue};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", content = "payload")]
@@ -25,9 +25,15 @@ pub enum WsEvent {
     #[serde(rename = "setup.error")]
     SetupError { message: String },
     #[serde(rename = "stack.health")]
-    StackHealth { services: Vec<ServiceStatus> },
+    StackHealth {
+        services: Vec<ServiceStatus>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        health_issues: Vec<StackHealthIssue>,
+    },
     #[serde(rename = "download.progress")]
     DownloadProgress { downloads: Vec<DownloadItem> },
+    #[serde(rename = "library.changed")]
+    LibraryChanged {},
     #[serde(rename = "media.ready")]
     MediaReady {
         media_type: MediaType,

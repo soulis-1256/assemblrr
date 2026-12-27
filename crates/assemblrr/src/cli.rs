@@ -350,7 +350,7 @@ pub async fn cmd_daemon_stop(port: u16, state_dir: &Path) -> Result<(), String> 
     ))
 }
 
-pub async fn cmd_daemon_install() -> Result<(), String> {
+pub async fn cmd_daemon_install(port: u16, state_dir: &Path) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     {
         let config_dir = dirs::config_dir()
@@ -371,7 +371,12 @@ pub async fn cmd_daemon_install() -> Result<(), String> {
             .map_err(|e| format!("Failed to write {}: {e}", unit_path.display()))?;
 
         run_cmd("systemctl", &["--user", "daemon-reload"]).await?;
-        run_cmd("systemctl", &["--user", "stop", "assemblrr.service"]).await?;
+        let _ = run_cmd("systemctl", &["--user", "stop", "assemblrr.service"]).await;
+        // If an unmanaged daemon (e.g. auto-started by the TUI) is holding the port,
+        // stop it cleanly so systemd can claim the port without an address collision.
+        if listening(port).await.unwrap_or(false) {
+            let _ = cmd_daemon_stop(port, state_dir).await;
+        }
         run_cmd(
             "systemctl",
             &["--user", "enable", "--now", "assemblrr.service"],
@@ -386,6 +391,7 @@ pub async fn cmd_daemon_install() -> Result<(), String> {
 
     #[cfg(windows)]
     {
+        let _ = (port, state_dir);
         let exe = std::env::current_exe()
             .map_err(|e| format!("Failed to resolve current executable: {e}"))?;
         let task_cmd = format!("\"{}\" daemon", exe.display());
@@ -414,11 +420,24 @@ pub async fn cmd_daemon_install() -> Result<(), String> {
 
     #[cfg(not(any(target_os = "linux", windows)))]
     {
+        let _ = (port, state_dir);
         Err(
             "Service installation is currently supported on Linux (systemd --user) and Windows"
                 .to_string(),
         )
     }
+}
+
+/// Removes the user auto-start service while keeping a live background daemon
+/// running so an open TUI session does not lose its connection.
+pub async fn cmd_daemon_uninstall_keep_running(
+    port: u16,
+    config: &Path,
+    state_dir: &Path,
+) -> Result<(), String> {
+    cmd_daemon_uninstall(port, state_dir).await?;
+    ensure_daemon_for_tui(port, config, state_dir).await?;
+    Ok(())
 }
 
 pub async fn cmd_daemon_uninstall(port: u16, state_dir: &Path) -> Result<(), String> {

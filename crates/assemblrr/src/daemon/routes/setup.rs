@@ -19,6 +19,7 @@ use crate::daemon::state::AppState;
 #[derive(Deserialize, Default)]
 pub struct SchemaQuery {
     #[serde(default)]
+    #[allow(dead_code)]
     pub mode: Option<String>,
 }
 
@@ -50,16 +51,11 @@ async fn editing_config(state: &AppState) -> Result<Option<Config>, DaemonApiErr
 
 pub async fn get_schema(
     State(state): State<Arc<AppState>>,
-    Query(q): Query<SchemaQuery>,
+    Query(_q): Query<SchemaQuery>,
 ) -> Result<Json<SetupSchemaResponse>, DaemonApiError> {
     let preflight = run_preflight(state.docker.as_ref()).await;
     let existing = editing_config(&state).await?;
-    let cli_mode = q.mode.as_deref() == Some("cli");
-    Ok(Json(build_setup_schema(
-        preflight,
-        existing.as_ref(),
-        cli_mode,
-    )))
+    Ok(Json(build_setup_schema(preflight, existing.as_ref(), false)))
 }
 
 pub async fn verify_step(
@@ -67,10 +63,19 @@ pub async fn verify_step(
     Path(step): Path<String>,
     Json(req): Json<VerifyStepRequest>,
 ) -> Result<Json<VerifyStepResponse>, DaemonApiError> {
-    let preflight = run_preflight(state.docker.as_ref()).await;
+    // Avoid spawning docker/df preflight subprocesses on every wizard step;
+    // `core_verify_step` only inspects Docker when verifying an enabled VPN.
+    let preflight = assemblrr_protocol::PreflightReport {
+        docker_available: false,
+        docker_compose_available: false,
+        detected_gpu: "none".to_string(),
+        disks: Vec::new(),
+        timezone: "UTC".to_string(),
+        default_install_dir: Config::default_install_dir().display().to_string(),
+        default_media_dir: Config::default_media_dir().display().to_string(),
+    };
     let existing = editing_config(&state).await?;
-    let cli_mode = req.answers.values.contains_key("seerr_enabled");
-    let schema = build_setup_schema(preflight, existing.as_ref(), cli_mode);
+    let schema = build_setup_schema(preflight, existing.as_ref(), false);
     Ok(Json(
         core_verify_step(&step, &schema, &req.answers, state.docker.as_ref()).await,
     ))
@@ -127,8 +132,7 @@ async fn start(
         Request::Apply(req) => {
             let preflight = run_preflight(state.docker.as_ref()).await;
             let existing = editing_config(&state).await?;
-            let cli_mode = req.answers.values.contains_key("seerr_enabled");
-            let schema = build_setup_schema(preflight, existing.as_ref(), cli_mode);
+            let schema = build_setup_schema(preflight, existing.as_ref(), false);
             let start_stack = req.start_stack.unwrap_or(true);
             let guard = state.setup_lock.clone().write_owned().await;
             let job = begin_setup(

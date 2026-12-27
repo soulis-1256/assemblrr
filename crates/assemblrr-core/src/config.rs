@@ -133,15 +133,29 @@ fn default_vpn_type() -> String {
     "wireguard".to_string()
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FeaturesConfig {
-    /// Optional Seerr overlay — defaults to false for naelu (ADR 0004).
-    #[serde(default)]
+    /// Seerr request portal & local discovery service — always enabled in the standard stack.
+    #[serde(default = "default_seerr_enabled")]
     pub seerr_enabled: bool,
     #[serde(default)]
     pub byparr_enabled: bool,
     #[serde(default)]
     pub usenet_enabled: bool,
+}
+
+fn default_seerr_enabled() -> bool {
+    true
+}
+
+impl Default for FeaturesConfig {
+    fn default() -> Self {
+        Self {
+            seerr_enabled: true,
+            byparr_enabled: false,
+            usenet_enabled: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -262,13 +276,13 @@ impl Config {
     pub fn default_install_dir() -> PathBuf {
         dirs::home_dir()
             .unwrap_or_else(|| PathBuf::from("."))
-            .join("naelu")
+            .join("assemblrr")
     }
 
     pub fn default_media_dir() -> PathBuf {
         dirs::home_dir()
             .unwrap_or_else(|| PathBuf::from("."))
-            .join("naelu-media")
+            .join("assemblrr-media")
     }
 
     pub fn load(path: &Path) -> CoreResult<Option<Self>> {
@@ -340,6 +354,32 @@ impl Config {
         )
     }
 
+    /// Resolves an explicit power-user TMDB Read Access Token override.
+    ///
+    /// By default, discovery uses the local Seerr container so no TMDB key
+    /// ever needs to be bundled. Users can still opt into direct TMDB via
+    /// `tmdb.read_access_token` in `config.toml` or `ASSEMBLRR_TMDB_TOKEN`.
+    pub fn resolve_explicit_tmdb_token(&self) -> Option<String> {
+        if let Some(tok) = self.tmdb.read_access_token.as_deref() {
+            let trimmed = tok.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+        if let Ok(val) = std::env::var("ASSEMBLRR_TMDB_TOKEN") {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+        None
+    }
+
+    /// Reads the local Seerr API key from `<install_dir>/config/seerr/settings.json`.
+    pub fn read_seerr_api_key(&self) -> Option<String> {
+        read_seerr_api_key(&self.paths.install_dir)
+    }
+
     /// Resolves the TMDB Read Access Token using clean precedence:
     /// 1. Explicit override in `config.toml`
     /// 2. `ASSEMBLRR_TMDB_TOKEN` environment variable
@@ -406,6 +446,21 @@ pub fn resolve_tmdb_token_global(
         }
     }
     option_env!("ASSEMBLRR_DEFAULT_TMDB_TOKEN")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+pub fn read_seerr_api_key(install_dir: &Path) -> Option<String> {
+    let path = install_dir
+        .join("config")
+        .join("seerr")
+        .join("settings.json");
+    let raw = fs::read_to_string(path).ok()?;
+    let json: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    json.get("main")
+        .and_then(|m| m.get("apiKey"))
+        .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
@@ -554,7 +609,7 @@ mod tests {
             tmdb: TmdbConfig::default(),
         };
 
-        assert!(!cfg.features.seerr_enabled);
+        assert!(cfg.features.seerr_enabled);
         cfg.save(&cfg_path).unwrap();
         let loaded = Config::load(&cfg_path).unwrap().unwrap();
         assert_eq!(loaded, cfg);
@@ -579,12 +634,12 @@ mod tests {
     #[test]
     fn normalizes_windows_paths_for_compose_env() {
         assert_eq!(
-            normalize_compose_path_str(r"C:\Users\alex\naelu-media"),
-            "C:/Users/alex/naelu-media"
+            normalize_compose_path_str(r"C:\Users\alex\assemblrr-media"),
+            "C:/Users/alex/assemblrr-media"
         );
         assert_eq!(
-            normalize_compose_path_str("/home/alex/naelu-media"),
-            "/home/alex/naelu-media"
+            normalize_compose_path_str("/home/alex/assemblrr-media"),
+            "/home/alex/assemblrr-media"
         );
     }
 }

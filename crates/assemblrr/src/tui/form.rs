@@ -7,6 +7,118 @@ use assemblrr_protocol::{
 };
 use serde_json::json;
 
+/// Simple single-line text input with full cursor movement.
+#[derive(Debug, Clone, Default)]
+pub struct TextInput {
+    pub value: String,
+    /// Character index (0..=chars().count()).
+    pub cursor: usize,
+}
+
+impl TextInput {
+    pub fn set(&mut self, text: impl Into<String>) {
+        self.value = text.into();
+        self.cursor = self.value.chars().count();
+    }
+
+    pub fn clear(&mut self) {
+        self.value.clear();
+        self.cursor = 0;
+    }
+
+    fn byte_index(&self, char_idx: usize) -> usize {
+        self.value
+            .char_indices()
+            .nth(char_idx)
+            .map(|(i, _)| i)
+            .unwrap_or(self.value.len())
+    }
+
+    pub fn insert_char(&mut self, c: char) {
+        let idx = self.byte_index(self.cursor);
+        self.value.insert(idx, c);
+        self.cursor += 1;
+    }
+
+    pub fn backspace(&mut self) {
+        if self.cursor == 0 {
+            return;
+        }
+        let start = self.byte_index(self.cursor - 1);
+        let end = self.byte_index(self.cursor);
+        self.value.replace_range(start..end, "");
+        self.cursor -= 1;
+    }
+
+    pub fn delete(&mut self) {
+        let len = self.value.chars().count();
+        if self.cursor >= len {
+            return;
+        }
+        let start = self.byte_index(self.cursor);
+        let end = self.byte_index(self.cursor + 1);
+        self.value.replace_range(start..end, "");
+    }
+
+    pub fn move_left(&mut self) {
+        self.cursor = self.cursor.saturating_sub(1);
+    }
+
+    pub fn move_right(&mut self) {
+        let len = self.value.chars().count();
+        if self.cursor < len {
+            self.cursor += 1;
+        }
+    }
+
+    pub fn move_home(&mut self) {
+        self.cursor = 0;
+    }
+
+    pub fn move_end(&mut self) {
+        self.cursor = self.value.chars().count();
+    }
+
+    pub fn clear_to_start(&mut self) {
+        let end = self.byte_index(self.cursor);
+        self.value.replace_range(0..end, "");
+        self.cursor = 0;
+    }
+
+    pub fn delete_word_back(&mut self) {
+        if self.cursor == 0 {
+            return;
+        }
+        let chars: Vec<char> = self.value.chars().collect();
+        let mut pos = self.cursor;
+        while pos > 0 && chars[pos - 1].is_whitespace() {
+            pos -= 1;
+        }
+        while pos > 0 && !chars[pos - 1].is_whitespace() {
+            pos -= 1;
+        }
+        let start = self.byte_index(pos);
+        let end = self.byte_index(self.cursor);
+        self.value.replace_range(start..end, "");
+        self.cursor = pos;
+    }
+
+    /// Renders the value with an inline vertical bar cursor at the active position.
+    pub fn render_with_cursor(&self, masked: bool) -> String {
+        let chars: Vec<char> = self.value.chars().collect();
+        let pos = self.cursor.min(chars.len());
+        if masked {
+            let left = "•".repeat(pos);
+            let right = "•".repeat(chars.len() - pos);
+            format!("{left}▏{right}")
+        } else {
+            let left: String = chars[..pos].iter().collect();
+            let right: String = chars[pos..].iter().collect();
+            format!("{left}▏{right}")
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PickerKind {
     Select,
@@ -14,7 +126,7 @@ pub enum PickerKind {
     DiskPicker,
 }
 
-/// Reusable schema-driven form state shared by the First-Run Setup Wizard and Settings editor.
+/// Reusable schema-driven form state shared by the Setup Wizard and Settings editor.
 #[derive(Debug, Clone)]
 pub struct SchemaForm {
     pub schema: SetupSchemaResponse,
@@ -25,8 +137,9 @@ pub struct SchemaForm {
     pub show_advanced: bool,
     pub settings_mode: bool,
     pub review_step: bool,
+    pub review_selected: usize,
     pub editing_text: bool,
-    pub text_buf: String,
+    pub text_input: TextInput,
     pub reveal_secret: bool,
     pub picker: Option<(PickerKind, usize)>,
     pub field_errors: BTreeMap<String, String>,
@@ -62,8 +175,9 @@ impl SchemaForm {
             show_advanced: settings_mode,
             settings_mode,
             review_step: false,
+            review_selected: 0,
             editing_text: false,
-            text_buf: String::new(),
+            text_input: TextInput::default(),
             reveal_secret: false,
             picker: None,
             field_errors: BTreeMap::new(),
@@ -126,8 +240,20 @@ impl SchemaForm {
         self.field_idx = next;
     }
 
+    pub fn move_review(&mut self, delta: isize) {
+        let len = self.summary_rows().len();
+        if len == 0 {
+            self.review_selected = 0;
+            return;
+        }
+        self.review_selected =
+            (self.review_selected as isize + delta).rem_euclid(len as isize) as usize;
+    }
+
+    /// Lock the stack config directory once installed—both in Settings and when
+    /// re-running the Setup Wizard—so users cannot accidentally orphan secrets/configs.
     pub fn is_field_readonly(&self, field: &SetupField) -> bool {
-        self.settings_mode && self.schema.installed && field.id == "install_dir"
+        self.schema.installed && field.id == "install_dir"
     }
 
     pub fn is_dirty(&self) -> bool {
@@ -143,6 +269,7 @@ impl SchemaForm {
     pub fn discard(&mut self) {
         self.answers = self.initial_answers.clone();
         self.editing_text = false;
+        self.text_input.clear();
         self.picker = None;
         self.field_errors.clear();
         self.banner = None;
@@ -235,6 +362,7 @@ impl SchemaForm {
             return;
         }
         self.field_errors.remove(&field.id);
+        self.banner = None;
         match field.field_type {
             FieldType::Toggle => {
                 let cur = self.answers.get_bool(&field.id).unwrap_or(false);
@@ -242,11 +370,8 @@ impl SchemaForm {
                 self.clamp_field_idx();
             }
             FieldType::Text | FieldType::Password | FieldType::Path => {
-                self.text_buf = self
-                    .answers
-                    .get_str(&field.id)
-                    .unwrap_or("")
-                    .to_string();
+                let existing = self.answers.get_str(&field.id).unwrap_or("").to_string();
+                self.text_input.set(existing);
                 self.editing_text = true;
             }
             FieldType::Select => {
@@ -269,7 +394,7 @@ impl SchemaForm {
             return;
         }
         if let Some(field) = self.selected_field().cloned() {
-            let val = self.text_buf.trim().to_string();
+            let val = self.text_input.value.trim().to_string();
             if field.secret && val.is_empty() {
                 self.answers.values.remove(&field.id);
             } else {
@@ -278,50 +403,25 @@ impl SchemaForm {
             self.field_errors.remove(&field.id);
         }
         self.editing_text = false;
-        self.text_buf.clear();
+        self.text_input.clear();
     }
 
     pub fn cancel_text_edit(&mut self) {
         self.editing_text = false;
-        self.text_buf.clear();
+        self.text_input.clear();
     }
 
-    pub fn cycle_select_inline(&mut self, delta: isize) {
-        let Some(field) = self.selected_field().cloned() else {
-            return;
-        };
-        if field.field_type == FieldType::Toggle {
-            let cur = self.answers.get_bool(&field.id).unwrap_or(false);
-            self.answers.values.insert(field.id.clone(), json!(!cur));
-            self.clamp_field_idx();
-            return;
-        }
-        if field.field_type != FieldType::Select || field.options.is_empty() {
-            return;
-        }
-        let cur = self.answers.get_str(&field.id).unwrap_or("");
-        let idx = field
-            .options
-            .iter()
-            .position(|o| o.value == cur)
-            .unwrap_or(0);
-        let next = (idx as isize + delta).rem_euclid(field.options.len() as isize) as usize;
-        self.answers
-            .values
-            .insert(field.id.clone(), json!(field.options[next].value));
-        self.field_errors.remove(&field.id);
-        self.clamp_field_idx();
+    pub fn can_pick_disk(&self) -> bool {
+        !self.schema.preflight.disks.is_empty()
+            && self.selected_field().is_some_and(|f| f.id == "media_dir")
     }
 
     pub fn open_disk_picker(&mut self) -> bool {
-        if self.schema.preflight.disks.is_empty() {
+        if !self.can_pick_disk() {
             return false;
         }
-        if self.current_step().is_some_and(|s| s.id == "storage") {
-            self.picker = Some((PickerKind::DiskPicker, 0));
-            return true;
-        }
-        false
+        self.picker = Some((PickerKind::DiskPicker, 0));
+        true
     }
 
     pub fn picker_move(&mut self, delta: isize) {
@@ -450,26 +550,57 @@ mod tests {
     use assemblrr_core::setup::schema::build_setup_schema;
     use assemblrr_protocol::PreflightReport;
 
-    fn cli_schema() -> SetupSchemaResponse {
-        build_setup_schema(
+    fn sample_schema(installed: bool) -> SetupSchemaResponse {
+        let mut s = build_setup_schema(
             PreflightReport {
                 docker_available: true,
                 docker_compose_available: true,
                 detected_gpu: "amd".into(),
                 disks: vec![],
                 timezone: "UTC".into(),
-                default_install_dir: "/home/u/naelu".into(),
-                default_media_dir: "/home/u/naelu-media".into(),
+                default_install_dir: "/home/u/assemblrr".into(),
+                default_media_dir: "/home/u/assemblrr-media".into(),
             },
             None,
-            true,
-        )
+            false,
+        );
+        s.installed = installed;
+        s
     }
 
     #[test]
-    fn cli_wizard_defaults_seerr_enabled_and_hides_vpn_fields_when_toggled_off() {
-        let mut form = SchemaForm::from_schema(cli_schema(), false, None);
-        assert_eq!(form.answers.get_bool("seerr_enabled"), Some(true));
+    fn text_input_supports_cursor_editing() {
+        let mut input = TextInput::default();
+        input.set("helo world");
+        input.move_home();
+        input.move_right();
+        input.move_right();
+        input.insert_char('l');
+        assert_eq!(input.value, "hello world");
+        input.move_end();
+        input.delete_word_back();
+        assert_eq!(input.value, "hello ");
+        input.backspace();
+        assert_eq!(input.value, "hello");
+    }
+
+    #[test]
+    fn wizard_hides_vpn_fields_when_toggled_off_and_locks_install_dir_when_installed() {
+        let mut form = SchemaForm::from_schema(sample_schema(true), false, None);
+        let storage_idx = form
+            .schema
+            .steps
+            .iter()
+            .position(|s| s.id == "storage")
+            .unwrap();
+        form.show_advanced = true;
+        form.select_step(storage_idx);
+        let install_field = form
+            .visible_fields()
+            .into_iter()
+            .find(|f| f.id == "install_dir")
+            .unwrap();
+        assert!(form.is_field_readonly(install_field));
 
         let vpn_idx = form
             .schema
@@ -481,7 +612,7 @@ mod tests {
         let on_count = form.visible_fields().len();
         assert!(on_count > 1);
 
-        // Toggle vpn_enabled off
+        // Toggle vpn_enabled off via Space/Enter
         form.start_edit_selected();
         assert_eq!(form.answers.get_bool("vpn_enabled"), Some(false));
         assert_eq!(form.visible_fields().len(), 1);
@@ -489,7 +620,7 @@ mod tests {
 
     #[test]
     fn settings_mode_tracks_dirty_and_discards_cleanly() {
-        let mut form = SchemaForm::from_schema(cli_schema(), true, None);
+        let mut form = SchemaForm::from_schema(sample_schema(true), true, None);
         assert!(!form.is_dirty());
         let quality_idx = form
             .schema
@@ -498,7 +629,9 @@ mod tests {
             .position(|s| s.id == "quality")
             .unwrap();
         form.select_step(quality_idx);
-        form.cycle_select_inline(1);
+        form.start_edit_selected();
+        form.picker_move(1);
+        form.picker_toggle_or_select();
         assert!(form.is_dirty());
         form.discard();
         assert!(!form.is_dirty());

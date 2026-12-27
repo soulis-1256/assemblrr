@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use assemblrr_core::catalog::CatalogEngine;
 use assemblrr_core::compose::compose_file_paths;
-use assemblrr_core::config::{read_trimmed_file, resolve_tmdb_token_global, Config, EndpointsConfig};
+use assemblrr_core::config::{read_trimmed_file, Config, EndpointsConfig};
 use assemblrr_core::docker::{expected_services, ContainerPsRow, DockerRunner};
 use assemblrr_core::events::EventBus;
 use assemblrr_core::playback::PlaybackEngine;
@@ -11,14 +11,14 @@ use assemblrr_core::requests::RequestEngine;
 use assemblrr_core::services::{
     read_bazarr_api_key, JellyfinClient, QbitClient, RadarrClient, ReqwestBazarrClient,
     ReqwestJellyfinClient, ReqwestProwlarrClient, ReqwestQbitClient, ReqwestRadarrClient,
-    ReqwestSonarrClient, ReqwestTmdbClient, SonarrClient, TmdbClient,
+    ReqwestSeerrMetadataClient, ReqwestSonarrClient, ReqwestTmdbClient, SonarrClient, TmdbClient,
 };
-use assemblrr_protocol::StackHealthIssue;
+use assemblrr_protocol::{ServiceStatus, StackHealthIssue};
 use tokio::sync::{Notify, OwnedSemaphorePermit, RwLock, Semaphore};
 
 pub struct RuntimeClients {
     pub tmdb: Arc<dyn TmdbClient>,
-    pub jellyfin: Arc<dyn JellyfinClient>,
+    pub jellyfin: Arc<ReqwestJellyfinClient>,
     pub radarr: Option<Arc<dyn RadarrClient>>,
     pub sonarr: Option<Arc<dyn SonarrClient>>,
     pub qbit: Option<Arc<dyn QbitClient>>,
@@ -147,6 +147,25 @@ impl AppState {
         Some(ReqwestSonarrClient::new(&cfg.endpoints.sonarr_url, Some(key)))
     }
 
+    pub async fn refresh_arr_health(&self) {
+        let (radarr, sonarr) = {
+            let guard = self.clients.read().await;
+            (guard.radarr.clone(), guard.sonarr.clone())
+        };
+        tokio::join!(
+            async {
+                if let Some(r) = radarr {
+                    let _ = r.check_health().await;
+                }
+            },
+            async {
+                if let Some(s) = sonarr {
+                    let _ = s.check_health().await;
+                }
+            },
+        );
+    }
+
     pub async fn collect_arr_health_issues(&self) -> Vec<StackHealthIssue> {
         let (radarr, sonarr) = {
             let guard = self.clients.read().await;
@@ -206,21 +225,60 @@ impl AppState {
     }
 }
 
+/// Returns true while core download/arr services are still booting, so
+/// transient inter-service startup alerts (e.g. Sonarr <-> qBittorrent) are
+/// suppressed until containers finish starting.
+pub fn core_services_settling(services: &[ServiceStatus]) -> bool {
+    const CORE_IDS: &[&str] = &[
+        "gluetun",
+        "qbittorrent",
+        "radarr",
+        "sonarr",
+        "prowlarr",
+        "sabnzbd",
+    ];
+    let any_active = services
+        .iter()
+        .any(|s| s.ready || s.state == "starting" || s.state == "running");
+    if !any_active {
+        return false;
+    }
+    services
+        .iter()
+        .any(|s| CORE_IDS.contains(&s.id.as_str()) && s.state == "starting")
+}
+
 fn build_runtime_clients(
     cfg: Option<&Config>,
-    config_path: &std::path::Path,
+    _config_path: &std::path::Path,
     events: EventBus,
 ) -> RuntimeClients {
     let endpoints: EndpointsConfig = cfg
         .map(|c| c.endpoints.clone())
         .unwrap_or_default();
 
-    let tmdb_token = cfg
-        .and_then(|c| c.resolve_tmdb_token(config_path))
-        .or_else(|| resolve_tmdb_token_global(None, config_path.parent()));
+    // Default to local Seerr for TMDB discovery so no personal TMDB key needs to
+    // be bundled in public builds; power users can still override via config/env.
+    let explicit_tmdb = cfg
+        .and_then(Config::resolve_explicit_tmdb_token)
+        .or_else(|| {
+            std::env::var("ASSEMBLRR_TMDB_TOKEN")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
 
-    let tmdb: Arc<dyn TmdbClient> = Arc::new(ReqwestTmdbClient::new(tmdb_token));
-    let jellyfin: Arc<dyn JellyfinClient> = Arc::new(ReqwestJellyfinClient::new(&endpoints.jellyfin_url));
+    let tmdb: Arc<dyn TmdbClient> = if let Some(tok) = explicit_tmdb {
+        Arc::new(ReqwestTmdbClient::new(Some(tok)))
+    } else if let Some(c) = cfg {
+        Arc::new(ReqwestSeerrMetadataClient::new(
+            &endpoints.seerr_url,
+            c.paths.install_dir.clone(),
+        ))
+    } else {
+        Arc::new(ReqwestTmdbClient::new(None))
+    };
+    let jellyfin = Arc::new(ReqwestJellyfinClient::new(&endpoints.jellyfin_url));
 
     let radarr_key = cfg.and_then(|c| c.read_arr_api_key("radarr"));
     let radarr: Option<Arc<dyn RadarrClient>> = radarr_key

@@ -698,22 +698,27 @@ impl RequestEngine {
                 let radarr = self.radarr.as_ref().ok_or_else(|| {
                     CoreError::NotConfigured("Radarr is not configured".to_string())
                 })?;
-                let queue = radarr.get_queue().await.unwrap_or_default();
+                let queue = radarr.get_queue().await?;
                 let maybe_movie_id = queue
                     .iter()
                     .find(|q| q.id == numeric_id)
-                    .and_then(|q| q.movie_id);
+                    .ok_or_else(|| CoreError::NotFound("Download is no longer in Radarr".into()))?
+                    .movie_id;
 
                 radarr.delete_queue_item(numeric_id, true).await?;
+                // A cancelled replacement disappears from the queue while the
+                // original is still playable. It must not emit media.ready.
+                self.tracker.lock().await.active_ids.remove(request_id);
 
                 // If movie has no file on disk yet, remove empty Radarr shell so card flips back to Request
                 if let Some(mid) = maybe_movie_id {
-                    if let Ok(movies) = radarr.list_movies().await {
-                        if let Some(m) = movies.into_iter().find(|m| m.id == mid) {
-                            if !m.has_file {
-                                let _ = radarr.delete_movie(mid, false).await;
-                            }
-                        }
+                    if radarr
+                        .list_movies()
+                        .await?
+                        .iter()
+                        .any(|m| m.id == mid && !m.has_file)
+                    {
+                        radarr.delete_movie(mid, false).await?;
                     }
                 }
                 Ok(CancelRequestResponse {
@@ -726,11 +731,13 @@ impl RequestEngine {
                 let sonarr = self.sonarr.as_ref().ok_or_else(|| {
                     CoreError::NotConfigured("Sonarr is not configured".to_string())
                 })?;
-                let queue = sonarr.get_queue().await.unwrap_or_default();
+                let queue = sonarr.get_queue().await?;
                 let target_dl = queue
                     .iter()
                     .find(|q| q.id == numeric_id)
-                    .and_then(|q| q.download_id.as_deref())
+                    .ok_or_else(|| CoreError::NotFound("Download is no longer in Sonarr".into()))?
+                    .download_id
+                    .as_deref()
                     .map(str::to_ascii_lowercase);
                 let ids: Vec<u64> = if let Some(dl_hash) = target_dl {
                     let matched: Vec<u64> = queue
@@ -751,6 +758,7 @@ impl RequestEngine {
                     vec![numeric_id]
                 };
                 sonarr.delete_queue_items_bulk(&ids, true, false).await?;
+                self.forget_transfers("sonarr", &ids).await;
                 Ok(CancelRequestResponse {
                     request_id: request_id.to_string(),
                     cancelled: true,
@@ -761,7 +769,7 @@ impl RequestEngine {
                 let radarr = self.radarr.as_ref().ok_or_else(|| {
                     CoreError::NotConfigured("Radarr is not configured".to_string())
                 })?;
-                let movies = radarr.list_movies().await.unwrap_or_default();
+                let movies = radarr.list_movies().await?;
                 let matched_movie = movies.into_iter().find(|m| m.tmdb_id == numeric_id);
                 if let Some(m) = &matched_movie {
                     let cmds = radarr.active_commands().await.unwrap_or_default();
@@ -771,7 +779,7 @@ impl RequestEngine {
                         }
                     }
                 }
-                let queue = radarr.get_queue().await.unwrap_or_default();
+                let queue = radarr.get_queue().await?;
                 let matching_ids: Vec<u64> = queue
                     .iter()
                     .filter(|q| q.tmdb_id == Some(numeric_id))
@@ -781,6 +789,7 @@ impl RequestEngine {
                     radarr
                         .delete_queue_items_bulk(&matching_ids, true, false)
                         .await?;
+                    self.forget_transfers("radarr", &matching_ids).await;
                 }
                 if let Some(m) = matched_movie {
                     if !m.has_file {
@@ -797,11 +806,15 @@ impl RequestEngine {
                 let sonarr = self.sonarr.as_ref().ok_or_else(|| {
                     CoreError::NotConfigured("Sonarr is not configured".to_string())
                 })?;
-                let tvdb = self.tmdb.tv_external_tvdb_id(numeric_id).await.ok().flatten();
-                let series_list = sonarr.list_series().await.unwrap_or_default();
+                let tvdb = self
+                    .tmdb
+                    .tv_external_tvdb_id(numeric_id)
+                    .await
+                    .ok()
+                    .flatten();
+                let series_list = sonarr.list_series().await?;
                 let matched_series = series_list.into_iter().find(|s| {
-                    s.tmdb_id == Some(numeric_id)
-                        || tvdb.is_some_and(|tid| s.tvdb_id == tid)
+                    s.tmdb_id == Some(numeric_id) || tvdb.is_some_and(|tid| s.tvdb_id == tid)
                 });
                 let resolved_tvdb = tvdb.or_else(|| matched_series.as_ref().map(|s| s.tvdb_id));
                 let series_id = matched_series.as_ref().map(|s| s.id);
@@ -857,7 +870,7 @@ impl RequestEngine {
                 }
 
                 // 2. Bulk-delete all matching queue entries in Sonarr + download client.
-                let queue = sonarr.get_queue().await.unwrap_or_default();
+                let queue = sonarr.get_queue().await?;
                 let mut matching_ids: Vec<u64> = Vec::new();
                 for q in &queue {
                     let matches = (resolved_tvdb.is_some() && q.tvdb_id == resolved_tvdb)
@@ -876,6 +889,7 @@ impl RequestEngine {
                     sonarr
                         .delete_queue_items_bulk(&matching_ids, true, false)
                         .await?;
+                    self.forget_transfers("sonarr", &matching_ids).await;
                 }
 
                 // 3. Delete empty series (which also aborts any in-flight EpisodeSearch loop)
@@ -897,21 +911,22 @@ impl RequestEngine {
                             .map(|ss| ss.season_number)
                             .collect();
                         if !pending_seasons.is_empty() {
-                            let _ = sonarr.unmonitor_seasons(s.id, &pending_seasons).await;
+                            sonarr.unmonitor_seasons(s.id, &pending_seasons).await?;
                         }
-                        if let Ok(eps) = sonarr.list_episodes(s.id).await {
+                        {
+                            let eps = sonarr.list_episodes(s.id).await?;
                             let pending_ep_ids: Vec<u64> = eps
                                 .into_iter()
                                 .filter(|e| e.monitored && !e.has_file)
                                 .map(|e| e.id)
                                 .collect();
                             if !pending_ep_ids.is_empty() {
-                                let _ = sonarr
+                                sonarr
                                     .set_episodes_monitored(&pending_ep_ids, false)
-                                    .await;
+                                    .await?;
                             }
                         }
-                        let _ = sonarr.set_series_monitored(s.id, false).await;
+                        sonarr.set_series_monitored(s.id, false).await?;
                     }
                 }
 
@@ -1102,109 +1117,191 @@ impl RequestEngine {
         }
     }
 
-    /// Permanently deletes a downloaded movie or series from disk (via Radarr/Sonarr),
-    /// removes its Jellyfin entry, and triggers a safe library refresh.
+    /// Look up the library entry before touching transfers. A queue item alone
+    /// is never proof that a title was deleted.
     pub async fn delete_library_item(
         &self,
         media_type: MediaType,
         tmdb_id: u64,
         jf_token: Option<&str>,
     ) -> CoreResult<DeleteLibraryResponse> {
-        let mut removed_any = false;
-        let mut label: Option<String> = None;
+        if tmdb_id == 0 {
+            return Err(CoreError::Validation("A valid TMDB ID is required".into()));
+        }
+        let jf_items = match (jf_token, media_type) {
+            (Some(token), MediaType::Movie) => self.jellyfin.list_movies(token).await?,
+            (Some(token), MediaType::Tv) => self.jellyfin.list_series(token).await?,
+            (None, _) => Vec::new(),
+        };
+        let mut item = jf_items.iter().find(|i| i.tmdb_id == Some(tmdb_id));
+        let mut label = None;
+        let missing =
+            || CoreError::NotFound(format!("Title {tmdb_id} was not found in the library"));
 
         match media_type {
             MediaType::Movie => {
                 if let Some(radarr) = &self.radarr {
-                    let queue = radarr.get_queue().await.unwrap_or_default();
-                    for q in queue.iter().filter(|q| q.tmdb_id == Some(tmdb_id)) {
-                        let _ = radarr.delete_queue_item(q.id, true).await;
-                        removed_any = true;
+                    let movies = radarr.list_movies().await?;
+                    let movie = movies.iter().find(|m| m.tmdb_id == tmdb_id);
+                    if item.is_none() && !movie.is_some_and(|m| m.has_file) {
+                        return Err(missing());
                     }
-                    if let Ok(movies) = radarr.list_movies().await {
-                        if let Some(m) = movies.into_iter().find(|m| m.tmdb_id == tmdb_id) {
-                            label = Some(m.title.clone());
-                            radarr.delete_movie(m.id, true).await?;
-                            removed_any = true;
-                        }
+                    let queue = radarr.get_queue().await?;
+                    let ids: Vec<_> = queue
+                        .iter()
+                        .filter(|q| {
+                            q.tmdb_id == Some(tmdb_id)
+                                || (q.tmdb_id.is_none()
+                                    && movie.is_some_and(|m| q.movie_id == Some(m.id)))
+                        })
+                        .map(|q| q.id)
+                        .collect();
+                    if !ids.is_empty() {
+                        radarr.delete_queue_items_bulk(&ids, true, false).await?;
+                        self.forget_transfers("radarr", &ids).await;
                     }
-                }
-                if let Some(tok) = jf_token {
-                    if let Ok(jf_movies) = self.jellyfin.list_movies(tok).await {
-                        if let Some(found) = jf_movies.into_iter().find(|m| m.tmdb_id == Some(tmdb_id)) {
-                            label.get_or_insert(found.name);
-                            let _ = self.jellyfin.delete_item(&found.id, tok).await;
-                            removed_any = true;
-                        }
+                    if let Some(m) = movie {
+                        radarr.delete_movie(m.id, true).await?;
+                        label = Some(m.title.clone());
                     }
-                    let _ = self.jellyfin.trigger_library_refresh_safe(tok).await;
                 }
             }
             MediaType::Tv => {
-                let tvdb = self.tmdb.tv_external_tvdb_id(tmdb_id).await.ok().flatten();
-                if let (Some(sonarr), Some(tvdb_id)) = (&self.sonarr, tvdb) {
-                    let queue = sonarr.get_queue().await.unwrap_or_default();
-                    for q in queue.iter().filter(|q| q.tvdb_id == Some(tvdb_id)) {
-                        let _ = sonarr.delete_queue_item(q.id, true).await;
-                        removed_any = true;
-                    }
-                    if let Ok(series_list) = sonarr.list_series().await {
-                        if let Some(s) = series_list.into_iter().find(|s| s.tvdb_id == tvdb_id) {
-                            label = Some(s.title.clone());
-                            sonarr.delete_series(s.id, true).await?;
-                            removed_any = true;
-                        }
-                    }
+                let series = match &self.sonarr {
+                    Some(sonarr) => sonarr.list_series().await?,
+                    None => Vec::new(),
+                };
+                // Prefer local identifiers so a metadata outage cannot turn
+                // a managed deletion into a Jellyfin-only deletion.
+                let direct = series.iter().find(|s| s.tmdb_id == Some(tmdb_id));
+                let local_id = direct
+                    .map(|s| s.tvdb_id)
+                    .or_else(|| item.and_then(|i| i.tvdb_id))
+                    .filter(|&id| id > 0);
+                let tvdb = if local_id.is_some() || (item.is_some() && self.sonarr.is_none()) {
+                    local_id
+                } else {
+                    self.tmdb
+                        .tv_external_tvdb_id(tmdb_id)
+                        .await?
+                        .filter(|&id| id > 0)
+                };
+                if item.is_none() {
+                    item = jf_items
+                        .iter()
+                        .find(|i| i.tmdb_id.is_none() && tvdb.is_some() && i.tvdb_id == tvdb);
                 }
-                if let Some(tok) = jf_token {
-                    if let Ok(jf_series) = self.jellyfin.list_series(tok).await {
-                        if let Some(found) = jf_series.into_iter().find(|s| {
-                            s.tmdb_id == Some(tmdb_id) || (tvdb.is_some() && s.tvdb_id == tvdb)
-                        }) {
-                            label.get_or_insert(found.name);
-                            let _ = self.jellyfin.delete_item(&found.id, tok).await;
-                            removed_any = true;
-                        }
+                if let Some(sonarr) = &self.sonarr {
+                    let managed = direct.or_else(|| {
+                        series
+                            .iter()
+                            .find(|s| s.tmdb_id.is_none() && Some(s.tvdb_id) == tvdb)
+                    });
+                    if managed.is_none()
+                        && tvdb.is_none()
+                        && series.iter().any(|s| s.tmdb_id.is_none())
+                    {
+                        return Err(CoreError::Conflict(
+                            "Could not identify the series in Sonarr. No files were removed."
+                                .into(),
+                        ));
                     }
-                    let _ = self.jellyfin.trigger_library_refresh_safe(tok).await;
+                    if item.is_none()
+                        && !managed.is_some_and(|s| {
+                            s.seasons.iter().any(|season| season.episode_file_count > 0)
+                        })
+                    {
+                        return Err(missing());
+                    }
+                    let queue = sonarr.get_queue().await?;
+                    let ids: Vec<_> = queue
+                        .iter()
+                        .filter(|q| {
+                            q.tmdb_id == Some(tmdb_id)
+                                || (q.tmdb_id.is_none()
+                                    && ((tvdb.is_some() && q.tvdb_id == tvdb)
+                                        || managed.is_some_and(|s| q.series_id == Some(s.id))))
+                        })
+                        .map(|q| q.id)
+                        .collect();
+                    if !ids.is_empty() {
+                        sonarr.delete_queue_items_bulk(&ids, true, false).await?;
+                        self.forget_transfers("sonarr", &ids).await;
+                    }
+                    if let Some(s) = managed {
+                        sonarr.delete_series(s.id, true).await?;
+                        label = Some(s.title.clone());
+                    }
                 }
             }
         }
 
-        if !removed_any {
-            return Err(CoreError::NotFound(format!(
-                "Title {tmdb_id} was not found in the library"
-            )));
+        if let Some(token) = jf_token {
+            if let Some(found) = item {
+                if let Err(error) = self.jellyfin.delete_item(&found.id, token).await {
+                    if label.is_some() {
+                        // The manager already removed the files. Still try to clear stale playback links.
+                        let _ = self.jellyfin.trigger_library_refresh_safe(token).await;
+                        warn!("Could not confirm Jellyfin deletion: {error}");
+                        let manager = match media_type {
+                            MediaType::Movie => "Radarr",
+                            MediaType::Tv => "Sonarr",
+                        };
+                        return Err(CoreError::Upstream {
+                            service: "library_update".into(),
+                            message: format!("{manager} removed this title, but Jellyfin couldn't confirm removal. Check the library after the next scan."),
+                        });
+                    }
+                    return Err(error);
+                }
+                label.get_or_insert_with(|| found.name.clone());
+            }
+            if label.is_some() {
+                self.jellyfin.trigger_library_refresh_safe(token).await.map_err(|error| {
+                    warn!("Could not refresh Jellyfin after deletion: {error}");
+                    CoreError::Upstream {
+                        service: "library_update".into(),
+                        message: "Deletion was accepted, but Jellyfin couldn't refresh. The title may still appear until the next scan.".into(),
+                    }
+                })?;
+            }
         }
-
-        let message = match label {
-            Some(title) => format!("Deleted '{title}' from library"),
-            None => "Deleted from library".to_string(),
-        };
-
+        let title = label.ok_or_else(missing)?;
         Ok(DeleteLibraryResponse {
             media_type,
             tmdb_id,
             deleted: true,
-            message,
+            message: format!("Deleted '{title}' from library"),
         })
     }
 
+    async fn forget_transfers(&self, service: &str, ids: &[u64]) {
+        let mut tracker = self.tracker.lock().await;
+        for id in ids {
+            tracker.active_ids.remove(&format!("{service}:{id}"));
+        }
+    }
+
     pub async fn list_downloads(&self) -> CoreResult<DownloadsResponse> {
+        Ok(self.download_snapshot().await.0)
+    }
+
+    // A failed queue read is not evidence that a transfer finished.
+    async fn download_snapshot(&self) -> (DownloadsResponse, bool, bool) {
         let mut items = Vec::new();
         let now = Instant::now();
 
         let (radarr_q, sonarr_q, qbit_torrents) = tokio::join!(
             async {
                 match &self.radarr {
-                    Some(r) => r.get_queue().await.unwrap_or_default(),
-                    None => Vec::new(),
+                    Some(r) => r.get_queue().await,
+                    None => Ok(Vec::new()),
                 }
             },
             async {
                 match &self.sonarr {
-                    Some(s) => s.get_queue().await.unwrap_or_default(),
-                    None => Vec::new(),
+                    Some(s) => s.get_queue().await,
+                    None => Ok(Vec::new()),
                 }
             },
             async {
@@ -1215,6 +1312,10 @@ impl RequestEngine {
             },
         );
 
+        let radarr_ok = radarr_q.is_ok();
+        let sonarr_ok = sonarr_q.is_ok();
+        let radarr_q = radarr_q.unwrap_or_default();
+        let sonarr_q = sonarr_q.unwrap_or_default();
         let qbit_by_hash: HashMap<String, QbitTorrentInfo> = qbit_torrents
             .into_iter()
             .map(|t| (t.hash.to_ascii_lowercase(), t))
@@ -1251,7 +1352,7 @@ impl RequestEngine {
             ));
         }
 
-        Ok(DownloadsResponse { downloads: items })
+        (DownloadsResponse { downloads: items }, radarr_ok, sonarr_ok)
     }
 
     pub async fn get_transfer_limits(&self) -> CoreResult<TransferLimits> {
@@ -1282,7 +1383,7 @@ impl RequestEngine {
     /// triggers a safe Jellyfin library scan and emits `media.ready`.
     pub async fn poll_and_broadcast(&self, jf_api_key: Option<&str>) -> CoreResult<Vec<DownloadItem>> {
         self.heal_active_torrents().await;
-        let resp = self.list_downloads().await?;
+        let (resp, radarr_ok, sonarr_ok) = self.download_snapshot().await;
         let current_ids: HashSet<String> =
             resp.downloads.iter().map(|d| d.request_id.clone()).collect();
 
@@ -1290,7 +1391,11 @@ impl RequestEngine {
             let mut tracker = self.tracker.lock().await;
             let mut finished = Vec::new();
             tracker.active_ids.retain(|id, info| {
-                if current_ids.contains(id) {
+                let queue_read = match info.media_type {
+                    MediaType::Movie => radarr_ok,
+                    MediaType::Tv => sonarr_ok,
+                };
+                if !queue_read || current_ids.contains(id) {
                     true
                 } else {
                     finished.push(info.clone());
@@ -1822,13 +1927,24 @@ mod tests {
         async fn report_playback(&self, _: &str, _: &JellyfinPlaybackReport) -> CoreResult<()> {
             Ok(())
         }
-        async fn trigger_library_refresh_safe(&self, _: &str) -> CoreResult<bool> {
+        async fn delete_item(&self, _: &str, token: &str) -> CoreResult<()> {
+            if token == "deny" {
+                return Err(CoreError::Unauthorized("Jellyfin refused deletion".into()));
+            }
+            Ok(())
+        }
+        async fn trigger_library_refresh_safe(&self, token: &str) -> CoreResult<bool> {
+            if token == "fail-refresh" {
+                return Err(CoreError::Conflict("Refresh failed".into()));
+            }
             self.refresh_called.store(true, Ordering::SeqCst);
             Ok(true)
         }
     }
 
+    #[derive(Default)]
     struct MockRadarr {
+        has_file: bool,
         queue: Mutex<Vec<ArrQueueRecord>>,
         deleted_queue_ids: Mutex<Vec<(u64, bool)>>,
         deleted_movie_ids: Mutex<Vec<u64>>,
@@ -1844,7 +1960,7 @@ mod tests {
                 year: Some(2021),
                 poster_url: Some("https://image.tmdb.org/t/p/w500/dune.jpg".into()),
                 monitored: true,
-                has_file: false,
+                has_file: self.has_file,
                 status: "released".into(),
                 is_available: true,
             }])
@@ -1956,6 +2072,7 @@ mod tests {
     #[tokio::test]
     async fn enriches_stale_queued_arr_record_with_live_qbit_progress() {
         let radarr = Arc::new(MockRadarr {
+            has_file: false,
             queue: Mutex::new(vec![ArrQueueRecord {
                 id: 99,
                 download_id: Some("E9369A1989ACA7CEC91E19AC66C24D340019384C".into()),
@@ -2010,50 +2127,71 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cancels_radarr_queue_item_and_removes_empty_movie_shell() {
-        let radarr = Arc::new(MockRadarr {
-            queue: Mutex::new(vec![ArrQueueRecord {
-                id: 77,
-                download_id: None,
-                movie_id: Some(9),
-                series_id: None,
-                episode_id: None,
-                tmdb_id: Some(438631),
-                tvdb_id: None,
-                title: "Dune.2021.2160p".into(),
-                media_title: Some("Dune".into()),
-                year: Some(2021),
-                poster_url: None,
-                status: "downloading".into(),
-                tracked_download_state: Some("downloading".into()),
-                size: 1000.0,
-                sizeleft: 400.0,
-                timeleft: Some("00:03:00".into()),
-            }]),
-            deleted_queue_ids: Mutex::new(vec![]),
-            deleted_movie_ids: Mutex::new(vec![]),
-        });
-        let jf = Arc::new(MockJellyfin {
-            refresh_called: AtomicBool::new(false),
-        });
-        let engine = RequestEngine::new(
-            Arc::new(MockTmdb),
-            jf,
-            Some(radarr.clone()),
-            None,
-            None,
-            EventBus::default(),
-        );
+    async fn cancels_radarr_queue_item_and_removes_only_empty_movie_shells() {
+        for has_file in [true, false] {
+            let radarr = Arc::new(MockRadarr {
+                has_file,
+                queue: Mutex::new(vec![ArrQueueRecord {
+                    id: 77,
+                    download_id: None,
+                    movie_id: Some(9),
+                    series_id: None,
+                    episode_id: None,
+                    tmdb_id: Some(438631),
+                    tvdb_id: None,
+                    title: "Dune.2021.2160p".into(),
+                    media_title: Some("Dune".into()),
+                    year: Some(2021),
+                    poster_url: None,
+                    status: "downloading".into(),
+                    tracked_download_state: Some("downloading".into()),
+                    size: 1000.0,
+                    sizeleft: 400.0,
+                    timeleft: Some("00:03:00".into()),
+                }]),
+                deleted_queue_ids: Mutex::new(vec![]),
+                deleted_movie_ids: Mutex::new(vec![]),
+            });
+            let jf = Arc::new(MockJellyfin {
+                refresh_called: AtomicBool::new(false),
+            });
+            let engine = RequestEngine::new(
+                Arc::new(MockTmdb),
+                jf,
+                Some(radarr.clone()),
+                None,
+                None,
+                EventBus::default(),
+            );
 
-        let res = engine.cancel_request("radarr:77").await.unwrap();
-        assert!(res.cancelled);
-        assert_eq!(*radarr.deleted_queue_ids.lock().await, vec![(77, true)]);
-        assert_eq!(*radarr.deleted_movie_ids.lock().await, vec![9]);
+            let mut events = engine.events.subscribe();
+            engine.poll_and_broadcast(Some("jf-tok")).await.unwrap();
+            if !has_file {
+                assert!(matches!(
+                    engine
+                        .delete_library_item(MediaType::Movie, 438631, None)
+                        .await,
+                    Err(CoreError::NotFound(_))
+                ));
+                assert!(radarr.deleted_queue_ids.lock().await.is_empty());
+                assert!(radarr.deleted_movie_ids.lock().await.is_empty());
+            }
+            let res = engine.cancel_request("radarr:77").await.unwrap();
+            assert!(res.cancelled);
+            assert_eq!(*radarr.deleted_queue_ids.lock().await, vec![(77, true)]);
+            let expected = if has_file { vec![] } else { vec![9] };
+            assert_eq!(*radarr.deleted_movie_ids.lock().await, expected);
+            engine.poll_and_broadcast(Some("jf-tok")).await.unwrap();
+            while let Ok(event) = events.try_recv() {
+                assert!(!matches!(event, WsEvent::MediaReady { .. }));
+            }
+        }
     }
 
     #[tokio::test]
     async fn poll_detects_import_completion_triggers_jellyfin_scan_and_emits_media_ready() {
         let radarr = Arc::new(MockRadarr {
+            has_file: false,
             queue: Mutex::new(vec![ArrQueueRecord {
                 id: 88,
                 download_id: None,
@@ -2122,6 +2260,7 @@ mod tests {
     #[tokio::test]
     async fn delete_library_item_removes_movie_and_refreshes_jellyfin() {
         let radarr = Arc::new(MockRadarr {
+            has_file: false,
             queue: Mutex::new(vec![]),
             deleted_queue_ids: Mutex::new(vec![]),
             deleted_movie_ids: Mutex::new(vec![]),
@@ -2145,6 +2284,51 @@ mod tests {
         assert!(res.deleted);
         assert_eq!(*radarr.deleted_movie_ids.lock().await, vec![9]);
         assert!(jf.refresh_called.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn deletion_fails_if_jellyfin_denies_removal_or_cannot_refresh() {
+        for token in ["deny", "fail-refresh"] {
+            let radarr = Arc::new(MockRadarr::default());
+            let engine = RequestEngine::new(
+                Arc::new(MockTmdb),
+                Arc::new(MockJellyfin {
+                    refresh_called: AtomicBool::new(false),
+                }),
+                Some(radarr.clone()),
+                None,
+                None,
+                EventBus::default(),
+            );
+            let err = engine
+                .delete_library_item(MediaType::Movie, 438631, Some(token))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, CoreError::Upstream{ service, .. } if service == "library_update")
+            );
+            assert_eq!(*radarr.deleted_movie_ids.lock().await, vec![9]);
+        }
+    }
+
+    #[tokio::test]
+    async fn jellyfin_only_refusal_is_not_reported_as_deletion() {
+        let engine = RequestEngine::new(
+            Arc::new(MockTmdb),
+            Arc::new(MockJellyfin {
+                refresh_called: AtomicBool::new(false),
+            }),
+            None,
+            None,
+            None,
+            EventBus::default(),
+        );
+        assert!(matches!(
+            engine
+                .delete_library_item(MediaType::Movie, 438631, Some("deny"))
+                .await,
+            Err(CoreError::Unauthorized(_))
+        ));
     }
 
     struct MockSonarrTv {

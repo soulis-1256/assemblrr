@@ -114,8 +114,8 @@ impl DaemonClient {
         Self::decode(resp).await
     }
 
-    pub async fn setup_schema_cli(&self) -> Result<SetupSchemaResponse, String> {
-        self.get("/v1/setup/schema?mode=cli").await
+    pub async fn setup_schema(&self) -> Result<SetupSchemaResponse, String> {
+        self.get("/v1/setup/schema").await
     }
 
     pub async fn setup_status(&self) -> Result<SetupStatus, String> {

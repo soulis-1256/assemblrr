@@ -330,7 +330,7 @@ impl TmdbClient for ReqwestTmdbClient {
     }
 }
 
-fn parse_year(date_str: Option<&str>) -> Option<u16> {
+pub(crate) fn parse_year(date_str: Option<&str>) -> Option<u16> {
     let s = date_str?;
     if s.len() >= 4 {
         s[..4].parse::<u16>().ok()
@@ -395,7 +395,7 @@ impl RawSearchItem {
 
 // TMDB list responses use numeric IDs. The movie and TV lists share a
 // namespace, so summaries can expose the same names as detail responses.
-fn genre_name(id: u64) -> Option<&'static str> {
+pub(crate) fn genre_name(id: u64) -> Option<&'static str> {
     Some(match id {
         12 => "Adventure",
         14 => "Fantasy",

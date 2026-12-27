@@ -154,7 +154,7 @@ impl PendingApply {
             p.sync_recyclarr |= old.plan.sync_recyclarr;
             p.wire_sabnzbd |= old.plan.wire_sabnzbd && job.target.features.usenet_enabled;
             p.unwire_sabnzbd |= old.plan.unwire_sabnzbd && !job.target.features.usenet_enabled;
-            p.wire_seerr |= old.plan.wire_seerr && job.target.features.seerr_enabled;
+            p.wire_seerr |= old.plan.wire_seerr;
             if old.plan.compose_up_all {
                 p.compose_up_all = true;
                 p.run_vpn_gate = job.target.vpn.enabled;
@@ -308,7 +308,7 @@ mod tests {
         assert_eq!(edited.status().completed, old.status().completed);
         assert_eq!(
             edited.status().remaining,
-            ["jellyfin", "bazarr", "recyclarr"]
+            ["jellyfin", "bazarr", "recyclarr", "seerr"]
         );
         assert_eq!(edited.jellyfin_login, old.jellyfin_login);
         assert!(edited.qbit_login.is_none());

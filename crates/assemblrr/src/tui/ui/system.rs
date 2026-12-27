@@ -7,21 +7,21 @@ use ratatui::Frame;
 use crate::tui::app::App;
 use crate::tui::theme;
 
-pub fn draw_system_tab(f: &mut Frame, app: &App, area: Rect) {
+pub fn draw_daemon_tab(f: &mut Frame, app: &App, area: Rect) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(11), Constraint::Min(8)])
+        .constraints([Constraint::Length(10), Constraint::Min(7)])
         .split(area);
 
     let ws_label = if app.ws_connected {
-        Span::styled("Connected (live events)", Style::default().fg(theme::OK))
+        Span::styled("● Connected (live updates)", Style::default().fg(theme::OK))
     } else {
-        Span::styled("Reconnecting…", Style::default().fg(theme::WARN))
+        Span::styled("◐ Reconnecting…", Style::default().fg(theme::WARN))
     };
     let svc_label = if app.daemon_service_installed {
-        Span::styled("Installed (auto-start enabled)", Style::default().fg(theme::OK))
+        Span::styled("Enabled (starts on login)", Style::default().fg(theme::OK))
     } else {
-        Span::styled("Not installed (manual daemon start)", Style::default().fg(theme::SUBTLE))
+        Span::styled("Off (manual start)", Style::default().fg(theme::SUBTLE))
     };
 
     let install_dir = app
@@ -40,16 +40,18 @@ pub fn draw_system_tab(f: &mut Frame, app: &App, area: Rect) {
         .map(|h| h.version.as_str())
         .unwrap_or(env!("CARGO_PKG_VERSION"));
 
-    let info_lines = vec![
+    let mut info_lines = vec![
         Line::from(vec![
-            Span::styled(" Daemon:       ", Style::default().fg(theme::MUTED)),
+            Span::styled(" Address:      ", Style::default().fg(theme::MUTED)),
             Span::styled(
-                format!("assemblrr v{version} on http://127.0.0.1:{}", app.port),
-                Style::default().fg(theme::TEXT).add_modifier(Modifier::BOLD),
+                format!("http://127.0.0.1:{} (v{version})", app.port),
+                Style::default()
+                    .fg(theme::TEXT)
+                    .add_modifier(Modifier::BOLD),
             ),
         ]),
         Line::from(vec![
-            Span::styled(" Live Stream:  ", Style::default().fg(theme::MUTED)),
+            Span::styled(" Status:       ", Style::default().fg(theme::MUTED)),
             ws_label,
         ]),
         Line::from(vec![
@@ -58,34 +60,39 @@ pub fn draw_system_tab(f: &mut Frame, app: &App, area: Rect) {
         ]),
         Line::from(vec![
             Span::styled(" Config File:  ", Style::default().fg(theme::MUTED)),
-            Span::styled(app.config_path.display().to_string(), Style::default().fg(theme::SUBTLE)),
+            Span::styled(
+                app.config_path.display().to_string(),
+                Style::default().fg(theme::SUBTLE),
+            ),
         ]),
         Line::from(vec![
-            Span::styled(" Stack Dir:    ", Style::default().fg(theme::MUTED)),
+            Span::styled(" Stack Folder: ", Style::default().fg(theme::MUTED)),
             Span::styled(install_dir, Style::default().fg(theme::SUBTLE)),
         ]),
         Line::from(vec![
-            Span::styled(" Media Dir:    ", Style::default().fg(theme::MUTED)),
+            Span::styled(" Media Folder: ", Style::default().fg(theme::MUTED)),
             Span::styled(media_dir, Style::default().fg(theme::SUBTLE)),
-        ]),
-        Line::from(""),
-        theme::hint_line(&[
-            ("i", "Install Auto-Start Service"),
-            ("u", "Uninstall Service"),
-            ("w", "Re-run Setup Wizard"),
         ]),
     ];
 
+    if let Some(busy) = app.visible_busy_label() {
+        info_lines.push(Line::from(Span::styled(
+            format!(" {} {busy}", theme::spinner(app.tick)),
+            Style::default()
+                .fg(theme::ACCENT_ALT)
+                .add_modifier(Modifier::BOLD),
+        )));
+    }
+
     let info = Paragraph::new(info_lines)
-        .block(theme::panel("Daemon & Environment", true))
+        .block(theme::panel("Local Daemon", true))
         .wrap(Wrap { trim: true });
     f.render_widget(info, chunks[0]);
 
-    // Dynamic SSH port-forwarding helper for remote server operators
     let ssh_cmd = build_ssh_tunnel_command(app);
-    let mut ssh_lines = vec![
+    let ssh_lines = vec![
         Line::from(Span::styled(
-            " Running assemblrr on a remote server over SSH? Forward your active service ports locally:",
+            " Managing a remote server over SSH? Forward your active web UIs to localhost:",
             Style::default().fg(theme::SUBTLE),
         )),
         Line::from(""),
@@ -97,27 +104,13 @@ pub fn draw_system_tab(f: &mut Frame, app: &App, area: Rect) {
         )),
         Line::from(""),
         Line::from(Span::styled(
-            " Quitting this TUI leaves both `assemblrr daemon` and your Docker containers running.",
+            " Closing this console leaves both the daemon and your Docker containers running.",
             Style::default().fg(theme::MUTED),
         )),
     ];
-    if let Some(st) = &app.stack_status {
-        let urls: Vec<String> = st
-            .services
-            .iter()
-            .filter_map(|s| s.ui_url.as_ref().map(|u| format!("{}: {}", s.name, u)))
-            .collect();
-        if !urls.is_empty() {
-            ssh_lines.push(Line::from(""));
-            ssh_lines.push(Line::from(Span::styled(
-                format!(" Active WebUIs: {}", urls.join("  ·  ")),
-                Style::default().fg(theme::SUBTLE),
-            )));
-        }
-    }
 
     let ssh_box = Paragraph::new(ssh_lines)
-        .block(theme::panel("SSH Remote Access Helper", false))
+        .block(theme::panel("Remote SSH Access", false))
         .wrap(Wrap { trim: true });
     f.render_widget(ssh_box, chunks[1]);
 }

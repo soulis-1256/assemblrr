@@ -79,6 +79,17 @@ impl ReqwestJellyfinClient {
         })
     }
 
+    /// A scan covers changes made before its start. Changes during a scan
+    /// may need a second pass even if the task finished successfully.
+    pub async fn library_scan_status(&self, token: &str) -> CoreResult<LibraryScanStatus> {
+        let tasks: Vec<RawScheduledTask> = self.get_json("/ScheduledTasks", Some(token)).await?;
+        let task = tasks
+            .into_iter()
+            .find(|t| t.key.as_deref() == Some("RefreshLibrary"))
+            .ok_or_else(|| CoreError::NotFound("Jellyfin RefreshLibrary task".into()))?;
+        task.scan_status()
+    }
+
     /// Completes first-boot Jellyfin 12.4+ startup wizard using the exact proven
     /// `GET /Startup/FirstUser` -> `POST /Startup/Configuration` -> `POST /Startup/User` ->
     /// `POST /Startup/Complete` flow, then ensures Movies + TV Shows libraries, subtitle
@@ -1019,17 +1030,7 @@ impl JellyfinClient for ReqwestJellyfinClient {
     /// Safely triggers a Jellyfin library scan without cancelling an already-running scan
     /// (preserving the proven `RefreshLibrary` check from `scripts/jellyfin-refresh.sh`).
     async fn trigger_library_refresh_safe(&self, token: &str) -> CoreResult<bool> {
-        let tasks: Vec<RawScheduledTask> = self
-            .get_json("/ScheduledTasks", Some(token))
-            .await
-            .unwrap_or_default();
-        let busy = tasks
-            .iter()
-            .find(|t| t.key.as_deref() == Some("RefreshLibrary"))
-            .and_then(|t| t.state.as_deref())
-            .map(|s| matches!(s, "Running" | "Cancelling"))
-            .unwrap_or(false);
-        if busy {
+        if self.library_scan_status(token).await?.busy {
             return Ok(false);
         }
 
@@ -1043,7 +1044,13 @@ impl JellyfinClient for ReqwestJellyfinClient {
                 service: "jellyfin".to_string(),
                 message: e.to_string(),
             })?;
-        Ok(resp.status().is_success())
+        if !resp.status().is_success() {
+            return Err(CoreError::Upstream {
+                service: "jellyfin".into(),
+                message: format!("Library refresh returned HTTP {}", resp.status()),
+            });
+        }
+        Ok(true)
     }
 
     async fn delete_item(&self, item_id: &str, token: &str) -> CoreResult<()> {
@@ -1064,6 +1071,16 @@ impl JellyfinClient for ReqwestJellyfinClient {
                 service: "jellyfin".to_string(),
                 message: format!("delete item HTTP {status}: {}", text.chars().take(200).collect::<String>()),
             });
+        }
+        // A 404 can also mean the DELETE route failed. Verify the known
+        // item is gone before reporting success, including after a 2xx.
+        let remaining: RawItemsResponse = self
+            .get_json(&format!("/Items?Ids={item_id}"), Some(token))
+            .await?;
+        if !remaining.items.is_empty() {
+            return Err(CoreError::Conflict(
+                "Jellyfin still lists this item after deletion".into(),
+            ));
         }
         Ok(())
     }
@@ -1263,11 +1280,61 @@ struct RawMediaSegment {
 struct RawScheduledTask {
     key: Option<String>,
     state: Option<String>,
+    last_execution_result: Option<ScanResult>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct ScanResult {
+    status: String,
+    start_time_utc: String,
+}
+
+pub struct LibraryScanStatus {
+    pub busy: bool,
+    pub completed_start: Option<std::time::SystemTime>,
+}
+
+impl RawScheduledTask {
+    fn scan_status(self) -> CoreResult<LibraryScanStatus> {
+        let completed_start = self
+            .last_execution_result
+            .filter(|result| result.status == "Completed")
+            .map(|result| {
+                time::OffsetDateTime::parse(
+                    &result.start_time_utc,
+                    &time::format_description::well_known::Rfc3339,
+                )
+                .map(std::time::SystemTime::from)
+                .map_err(|_| CoreError::Upstream {
+                    service: "jellyfin".into(),
+                    message: "Invalid library scan timestamp".into(),
+                })
+            })
+            .transpose()?;
+        Ok(LibraryScanStatus {
+            busy: self.state.as_deref() != Some("Idle"),
+            completed_start,
+        })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_successful_scan_has_a_coverage_time() {
+        for status in ["Completed", "Cancelled", "Failed"] {
+            let task: RawScheduledTask = serde_json::from_value(json!({
+                "Key": "RefreshLibrary", "State": "Idle",
+                "LastExecutionResult": { "StartTimeUtc": "2026-12-27T14:47:44.4974822Z", "Status": status }
+            })).unwrap();
+            let scan = task.scan_status().unwrap();
+            assert!(!scan.busy);
+            assert_eq!(scan.completed_start.is_some(), status == "Completed");
+        }
+    }
 
     #[test]
     fn mediabrowser_header_uses_modern_format_never_emby() {

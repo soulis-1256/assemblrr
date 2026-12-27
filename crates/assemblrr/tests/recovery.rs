@@ -137,7 +137,11 @@ async fn exercise_recovery(rename: bool) {
                 let writes = writes.clone();
                 async move {
                     let path = uri.path();
-                    if path.starts_with("/api/v") && method != axum::http::Method::GET {
+                    if path.starts_with("/api/v")
+                        && !path.starts_with("/api/v1/auth/jellyfin")
+                        && !path.starts_with("/api/v1/settings/")
+                        && method != axum::http::Method::GET
+                    {
                         writes.fetch_add(1, Ordering::SeqCst);
                     }
                     Json(match path {
@@ -150,11 +154,18 @@ async fn exercise_recovery(rename: bool) {
                     }
                     "/api/v3/rootfolder"
                     | "/api/v3/downloadclient"
+                    | "/api/v3/qualityprofile"
                     | "/api/v1/applications"
                     | "/api/v1/indexer"
                     | "/api/v1/indexer/schema"
                     | "/api/v1/indexerProxy"
+                    | "/api/v1/settings/radarr"
+                    | "/api/v1/settings/sonarr"
+                    | "/api/v1/settings/jellyfin/library/sync"
                     | "/Library/VirtualFolders" => json!([]),
+                    "/api/v1/settings/public" => json!({"initialized": true}),
+                    "/api/v1/settings/jellyfin/sync" => json!({"running": true}),
+                    "/api/v1/auth/jellyfin" => json!({"id": 1}),
                     "/System/Info/Public" => {
                         if phase.load(Ordering::SeqCst) == 0 {
                             entered.notify_one();
@@ -217,7 +228,8 @@ async fn exercise_recovery(rename: bool) {
     endpoints.sonarr_url = base.clone();
     endpoints.prowlarr_url = base.clone();
     endpoints.jellyfin_url = base.clone();
-    endpoints.bazarr_url = base;
+    endpoints.bazarr_url = base.clone();
+    endpoints.seerr_url = base;
     cfg.save(&path).unwrap();
     fs::create_dir_all(cfg.secrets_dir()).unwrap();
     fs::write(cfg.secrets_dir().join("auth_password.txt"), "old-login").unwrap();
@@ -272,7 +284,7 @@ async fn exercise_recovery(rename: bool) {
         pending.completed,
         ["qbittorrent", "radarr", "sonarr", "prowlarr"]
     );
-    assert_eq!(pending.remaining, ["jellyfin", "bazarr"]);
+    assert_eq!(pending.remaining, ["jellyfin", "bazarr", "seerr"]);
     daemon.child.kill().await.unwrap();
     let before = writes.load(Ordering::SeqCst);
     assert!(before > 0);

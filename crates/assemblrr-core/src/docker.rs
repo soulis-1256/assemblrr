@@ -385,9 +385,13 @@ pub fn expected_services(cfg: Option<&Config>) -> Vec<(&'static str, &'static st
     let qbit_url = cfg
         .map(|c| c.endpoints.qbit_url.clone())
         .unwrap_or_else(|| "http://127.0.0.1:8081".to_string());
+    let seerr_url = cfg
+        .map(|c| c.endpoints.seerr_url.clone())
+        .unwrap_or_else(|| "http://127.0.0.1:5055".to_string());
 
     let mut svcs = vec![
         ("jellyfin", "Jellyfin", Some(jellyfin_url)),
+        ("seerr", "Seerr", Some(seerr_url)),
         ("radarr", "Radarr", Some(radarr_url)),
         ("sonarr", "Sonarr", Some(sonarr_url)),
         ("prowlarr", "Prowlarr", Some(prowlarr_url)),
@@ -400,9 +404,6 @@ pub fn expected_services(cfg: Option<&Config>) -> Vec<(&'static str, &'static st
         if c.vpn.enabled {
             svcs.push(("gluetun", "Gluetun (VPN)", None));
             svcs.push(("deunhealth", "Deunhealth", None));
-        }
-        if c.features.seerr_enabled {
-            svcs.push(("seerr", "Seerr", Some(c.endpoints.seerr_url.clone())));
         }
         if c.features.byparr_enabled {
             svcs.push(("byparr", "Byparr", None));
@@ -449,9 +450,11 @@ pub fn build_stack_status(
                 let detail = if is_ready {
                     None
                 } else if normalized_state == "starting" {
-                    Some("healthcheck pending".to_string())
+                    Some("Starting up…".to_string())
+                } else if r.state == "exited" || r.state == "created" {
+                    Some("Stopped".to_string())
                 } else {
-                    Some(format!("container {}", r.state))
+                    Some(format!("Status: {}", r.state))
                 };
                 (normalized_state, r.health.clone(), is_ready, detail)
             }
@@ -459,7 +462,7 @@ pub fn build_stack_status(
                 "stopped".to_string(),
                 None,
                 false,
-                Some("not created".to_string()),
+                Some("Not started".to_string()),
             ),
         };
         if ready {

@@ -58,12 +58,11 @@ pub fn selected_overlays_for_os(cfg: &Config, is_windows: bool) -> Vec<EmbeddedO
         _ => {}
     }
 
-    if cfg.features.seerr_enabled {
-        overlays.push(EmbeddedOverlay {
-            filename: "seerr.yaml",
-            contents: SEERR_YAML,
-        });
-    }
+    // Seerr is part of every standard stack (phone/web portal + local discovery).
+    overlays.push(EmbeddedOverlay {
+        filename: "seerr.yaml",
+        contents: SEERR_YAML,
+    });
 
     if cfg.features.byparr_enabled {
         overlays.push(EmbeddedOverlay {
@@ -198,15 +197,16 @@ mod tests {
     }
 
     #[test]
-    fn default_naelu_overlays_exclude_seerr() {
+    fn default_overlays_include_seerr() {
         let cfg = sample_cfg();
         let names: Vec<&str> = selected_overlays(&cfg)
             .into_iter()
             .map(|o| o.filename)
             .collect();
-        assert_eq!(names, vec!["base.yaml", "direct-access.yaml", "gpu-amd.yaml"]);
-        assert!(!names.contains(&"seerr.yaml"));
-        assert!(!BASE_YAML.contains("seerr:"));
+        assert_eq!(
+            names,
+            vec!["base.yaml", "direct-access.yaml", "gpu-amd.yaml", "seerr.yaml"]
+        );
     }
 
     #[test]
@@ -214,7 +214,6 @@ mod tests {
         let mut cfg = sample_cfg();
         cfg.vpn.enabled = true;
         cfg.media.gpu_transcoding = "nvidia".to_string();
-        cfg.features.seerr_enabled = true;
         cfg.features.byparr_enabled = true;
         cfg.features.usenet_enabled = true;
         let names: Vec<&str> = selected_overlays(&cfg)
@@ -242,7 +241,7 @@ mod tests {
             .into_iter()
             .map(|o| o.filename)
             .collect();
-        assert_eq!(names, vec!["base.yaml", "direct-access.yaml"]);
+        assert_eq!(names, vec!["base.yaml", "direct-access.yaml", "seerr.yaml"]);
 
         cfg.media.gpu_transcoding = "nvidia".to_string();
         let nv_names: Vec<&str> = selected_overlays_for_os(&cfg, true)
@@ -251,7 +250,7 @@ mod tests {
             .collect();
         assert_eq!(
             nv_names,
-            vec!["base.yaml", "direct-access.yaml", "gpu-nvidia.yaml"]
+            vec!["base.yaml", "direct-access.yaml", "gpu-nvidia.yaml", "seerr.yaml"]
         );
     }
 }

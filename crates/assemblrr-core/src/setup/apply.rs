@@ -219,10 +219,8 @@ pub fn config_from_answers(
         .or_else(|| existing.map(|c| c.features.usenet_enabled))
         .unwrap_or(false);
 
-    let seerr_enabled = answers
-        .get_bool("seerr_enabled")
-        .or_else(|| existing.map(|c| c.features.seerr_enabled))
-        .unwrap_or(false);
+    // Seerr is always enabled as part of the standard stack.
+    let seerr_enabled = true;
 
     let usenet_host = answers
         .get_str("usenet_host")
@@ -366,7 +364,7 @@ pub fn compute_apply_plan(
             sync_recyclarr: true,
             wire_sabnzbd: next.features.usenet_enabled,
             unwire_sabnzbd: false,
-            wire_seerr: next.features.seerr_enabled,
+            wire_seerr: true,
         };
     };
 
@@ -413,8 +411,7 @@ pub fn compute_apply_plan(
         wire_sabnzbd: next.features.usenet_enabled
             && (account_changed || paths_changed || usenet_changed),
         unwire_sabnzbd: prev.features.usenet_enabled && !next.features.usenet_enabled,
-        wire_seerr: next.features.seerr_enabled
-            && (account_changed || quality_changed || paths_changed || seerr_toggled),
+        wire_seerr: account_changed || quality_changed || paths_changed || seerr_toggled,
     }
 }
 
@@ -1753,8 +1750,8 @@ mod tests {
             schema_version: 2,
             installed: true,
             paths: PathsConfig {
-                install_dir: PathBuf::from("/home/user/naelu"),
-                media_dir: PathBuf::from("/home/user/naelu-media"),
+                install_dir: PathBuf::from("/home/user/assemblrr"),
+                media_dir: PathBuf::from("/home/user/assemblrr-media"),
             },
             account: AccountConfig {
                 username: "soulis".to_string(),
@@ -1779,7 +1776,7 @@ mod tests {
                 port_forwarding: false,
             },
             features: FeaturesConfig {
-                seerr_enabled: false,
+                seerr_enabled: true,
                 byparr_enabled: true,
                 usenet_enabled: false,
             },
@@ -1802,7 +1799,7 @@ mod tests {
     }
 
     #[test]
-    fn quality_only_change_only_syncs_recyclarr() {
+    fn quality_only_change_syncs_recyclarr_and_seerr() {
         let prev = installed_cfg();
         let mut next = prev.clone();
         next.media.quality_tier = "1080p".to_string();
@@ -1815,6 +1812,7 @@ mod tests {
         assert!(!plan.wire_qbit && !plan.wire_radarr && !plan.wire_sonarr);
         assert!(!plan.wire_prowlarr && !plan.wire_jellyfin && !plan.wire_bazarr);
         assert!(plan.sync_recyclarr);
+        assert!(plan.wire_seerr);
         assert!(plan.needs_radarr_client() && plan.needs_sonarr_client());
     }
 
@@ -1868,15 +1866,14 @@ mod tests {
     }
 
     #[test]
-    fn enabling_seerr_and_usenet_wires_only_relevant_services() {
+    fn enabling_usenet_and_changing_quality_wires_relevant_services() {
         let prev = installed_cfg();
         let mut next = prev.clone();
-        next.features.seerr_enabled = true;
         next.features.usenet_enabled = true;
 
         let plan = compute_apply_plan(Some(&prev), &next, &SecretChanges::default());
         assert!(plan.compose_up_all);
-        assert!(plan.wire_seerr);
+        assert!(!plan.wire_seerr);
         assert!(plan.wire_sabnzbd);
         assert!(!plan.unwire_sabnzbd);
         assert!(plan.needs_radarr_client() && plan.needs_sonarr_client());
@@ -1888,7 +1885,7 @@ mod tests {
         assert!(!off_plan.wire_sabnzbd);
         assert!(off_plan.unwire_sabnzbd);
 
-        // Changing quality when Seerr is enabled updates Seerr too
+        // Changing quality updates Recyclarr and Seerr profiles
         let mut q = next.clone();
         q.media.quality_tier = "1080p".to_string();
         let q_plan = compute_apply_plan(Some(&next), &q, &SecretChanges::default());

@@ -10,12 +10,9 @@ use crate::tui::ui::setup::{draw_form_fields_panel, draw_form_picker_modal};
 
 pub fn draw_settings_tab(f: &mut Frame, app: &App, area: Rect) {
     let Some(form) = &app.settings_form else {
-        let p = Paragraph::new(format!(
-            " {} Loading settings schema from daemon…",
-            theme::spinner(app.tick)
-        ))
-        .style(Style::default().fg(theme::ACCENT))
-        .block(theme::panel("Settings", true));
+        let p = Paragraph::new(format!(" {} Loading settings…", theme::spinner(app.tick)))
+            .style(Style::default().fg(theme::ACCENT))
+            .block(theme::panel("Settings", true));
         f.render_widget(p, area);
         return;
     };
@@ -31,7 +28,7 @@ pub fn draw_settings_tab(f: &mut Frame, app: &App, area: Rect) {
 
     let cols = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Length(28), Constraint::Min(44)])
+        .constraints([Constraint::Length(26), Constraint::Min(44)])
         .split(vert[0]);
 
     let items: Vec<ListItem> = form
@@ -61,21 +58,16 @@ pub fn draw_settings_tab(f: &mut Frame, app: &App, area: Rect) {
         })
         .collect();
 
-    let sidebar_title = if app.settings_focus_sidebar {
-        "Categories (focused)"
-    } else {
-        "Categories ([/])"
-    };
-    let sidebar = List::new(items).block(theme::panel(sidebar_title, app.settings_focus_sidebar));
+    let sidebar = List::new(items).block(theme::panel("Categories", app.settings_focus_sidebar));
     f.render_widget(sidebar, cols[0]);
 
-    draw_form_fields_panel(f, app, form, cols[1], true);
+    draw_form_fields_panel(f, app, form, cols[1], true, !app.settings_focus_sidebar);
 
     if dirty {
         let label = if form.replace_id.is_some() {
-            " Reviewing interrupted changes — Save & Apply will replace the pending job.  "
+            " Reviewing interrupted setup — applying will replace the unfinished run.  "
         } else {
-            " Unsaved settings changes — diff-aware apply will only touch affected services.  "
+            " You have unsaved changes — only affected services will restart.  "
         };
         let mut spans = vec![Span::styled(
             label,
@@ -83,10 +75,9 @@ pub fn draw_settings_tab(f: &mut Frame, app: &App, area: Rect) {
                 .fg(theme::WARN)
                 .add_modifier(Modifier::BOLD),
         )];
-        spans.extend(theme::key_hint("Ctrl+S", "Save & Apply"));
+        spans.extend(theme::key_hint("Ctrl+S", "Apply"));
         spans.extend(theme::key_hint("D", "Discard"));
-        let bar = Paragraph::new(Line::from(spans))
-            .block(theme::panel("Pending Edits", false));
+        let bar = Paragraph::new(Line::from(spans)).block(theme::panel("Unsaved Changes", false));
         f.render_widget(bar, vert[1]);
     }
 

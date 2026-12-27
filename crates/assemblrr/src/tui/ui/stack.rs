@@ -13,16 +13,18 @@ pub fn draw_stack_tab(f: &mut Frame, app: &App, area: Rect) {
         return;
     }
 
-    let has_issues = app
-        .stack_status
-        .as_ref()
-        .is_some_and(|s| !s.health_issues.is_empty())
-        || !app.setup_warnings.is_empty();
+    let settling = app.stack_any_starting();
+    let has_issues = !settling
+        && (app
+            .stack_status
+            .as_ref()
+            .is_some_and(|s| !s.health_issues.is_empty())
+            || !app.setup_warnings.is_empty());
 
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(4),
+            Constraint::Length(3),
             Constraint::Min(8),
             Constraint::Length(if has_issues { 7 } else { 0 }),
         ])
@@ -38,37 +40,50 @@ pub fn draw_stack_tab(f: &mut Frame, app: &App, area: Rect) {
 fn draw_stack_summary(f: &mut Frame, app: &App, area: Rect) {
     let mut spans = Vec::new();
     if let Some(st) = &app.stack_status {
+        let any_starting = st.services.iter().any(|s| s.state == "starting");
         let ratio_color = if st.total_count > 0 && st.ready_count == st.total_count {
             theme::OK
-        } else if st.ready_count > 0 {
+        } else if st.ready_count > 0 || any_starting {
             theme::WARN
         } else {
             theme::ERR
         };
-        spans.push(Span::styled(" Services: ", Style::default().fg(theme::MUTED)));
+        let state_word = if st.total_count > 0 && st.ready_count == st.total_count {
+            format!("All {} services healthy", st.total_count)
+        } else if any_starting {
+            format!(
+                "{} Starting up ({}/{} ready) — checks will update automatically",
+                theme::spinner(app.tick),
+                st.ready_count,
+                st.total_count
+            )
+        } else if st.ready_count == 0 {
+            "Stopped".to_string()
+        } else {
+            format!("{}/{} services ready", st.ready_count, st.total_count)
+        };
+
+        spans.push(Span::styled(" Status: ", Style::default().fg(theme::MUTED)));
         spans.push(Span::styled(
-            format!("{}/{} ready", st.ready_count, st.total_count),
+            state_word,
             Style::default()
                 .fg(ratio_color)
                 .add_modifier(Modifier::BOLD),
         ));
-        spans.push(Span::styled("   Docker: ", Style::default().fg(theme::MUTED)));
-        spans.push(Span::styled(
-            if st.docker_available { "OK" } else { "Unavailable" },
-            Style::default().fg(if st.docker_available {
-                theme::OK
-            } else {
-                theme::ERR
-            }),
-        ));
+        if !st.docker_available {
+            spans.push(Span::styled(
+                "   Docker unavailable",
+                Style::default().fg(theme::ERR).add_modifier(Modifier::BOLD),
+            ));
+        }
     } else {
         spans.push(Span::styled(
-            format!(" {} Querying stack status…", theme::spinner(app.tick)),
+            format!(" {} Checking services…", theme::spinner(app.tick)),
             Style::default().fg(theme::ACCENT),
         ));
     }
 
-    if let Some(busy) = &app.busy_label {
+    if let Some(busy) = app.visible_busy_label() {
         spans.push(Span::styled(
             format!("   {} {busy}", theme::spinner(app.tick)),
             Style::default()
@@ -77,26 +92,18 @@ fn draw_stack_summary(f: &mut Frame, app: &App, area: Rect) {
         ));
     }
 
-    let lines = vec![
-        Line::from(spans),
-        theme::hint_line(&[
-            ("s", "Start"),
-            ("x", "Stop"),
-            ("r", "Restart"),
-            ("Enter/l", "Logs"),
-            ("R", "Refresh"),
-        ]),
-    ];
-
-    let p = Paragraph::new(lines).block(theme::panel("Stack Overview", false));
+    let p = Paragraph::new(Line::from(spans)).block(theme::panel("Overview", false));
     f.render_widget(p, area);
 }
 
 fn draw_services_table(f: &mut Frame, app: &App, area: Rect) {
     let Some(status) = &app.stack_status else {
-        let p = Paragraph::new(" Loading Docker container status…")
-            .style(Style::default().fg(theme::MUTED))
-            .block(theme::panel("Services", true));
+        let p = Paragraph::new(format!(
+            " {} Loading service status…",
+            theme::spinner(app.tick)
+        ))
+        .style(Style::default().fg(theme::MUTED))
+        .block(theme::panel("Services", true));
         f.render_widget(p, area);
         return;
     };
@@ -106,9 +113,10 @@ fn draw_services_table(f: &mut Frame, app: &App, area: Rect) {
         .iter()
         .map(|svc| {
             let (dot, color) = theme::state_badge(&svc.state, svc.ready);
+            let label = theme::human_state_label(&svc.state, svc.ready);
             Row::new(vec![
                 Span::styled(format!(" {dot} {}", svc.name), Style::default().fg(color)),
-                Span::styled(svc.state.clone(), Style::default().fg(color)),
+                Span::styled(label, Style::default().fg(color)),
                 Span::styled(
                     svc.ui_url.clone().unwrap_or_else(|| "—".to_string()),
                     Style::default().fg(theme::ACCENT_ALT),
@@ -131,14 +139,14 @@ fn draw_services_table(f: &mut Frame, app: &App, area: Rect) {
         ],
     )
     .header(
-        Row::new(vec![" Service", "State", "WebUI (Localhost)", "Detail"]).style(
+        Row::new(vec![" Service", "Status", "Web UI", "Details"]).style(
             Style::default()
                 .fg(theme::ACCENT)
                 .add_modifier(Modifier::BOLD),
         ),
     )
     .row_highlight_style(theme::highlight_style())
-    .block(theme::panel("Stack Services", true));
+    .block(theme::panel("Services", true));
 
     let mut state = TableState::default();
     if !status.services.is_empty() {
@@ -151,7 +159,10 @@ fn draw_health_issues(f: &mut Frame, app: &App, area: Rect) {
     let mut lines = Vec::new();
     for w in &app.setup_warnings {
         lines.push(Line::from(vec![
-            Span::styled(" [setup] ", Style::default().fg(theme::WARN).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                " [setup] ",
+                Style::default().fg(theme::WARN).add_modifier(Modifier::BOLD),
+            ),
             Span::styled(w.clone(), Style::default().fg(theme::TEXT)),
         ]));
     }
@@ -172,15 +183,30 @@ fn draw_health_issues(f: &mut Frame, app: &App, area: Rect) {
         }
     }
     let p = Paragraph::new(lines)
-        .block(theme::panel("Warnings & Diagnostics", false))
+        .block(theme::panel("Warnings", false))
         .wrap(Wrap { trim: true });
     f.render_widget(p, area);
+}
+
+fn wrapped_visual_line_count(lines: &[String], width: u16) -> usize {
+    let w = usize::from(width.max(1));
+    lines
+        .iter()
+        .map(|l| {
+            let chars = l.chars().count();
+            if chars == 0 {
+                1
+            } else {
+                chars.div_ceil(w)
+            }
+        })
+        .sum()
 }
 
 fn draw_logs_viewer(f: &mut Frame, app: &App, logs: &crate::tui::app::LogsViewState, area: Rect) {
     f.render_widget(Clear, area);
     let title = format!(
-        "Logs: {} (last {} lines){}",
+        "{} Logs (last {} lines){}",
         logs.service_name,
         logs.tail,
         if logs.loading { "  loading…" } else { "" }
@@ -188,11 +214,6 @@ fn draw_logs_viewer(f: &mut Frame, app: &App, logs: &crate::tui::app::LogsViewSt
     let block = theme::panel(title, true);
     let inner = block.inner(area);
     f.render_widget(block, area);
-
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Min(4), Constraint::Length(1)])
-        .split(inner);
 
     let lines: Vec<Line> = if let Some(err) = &logs.error {
         vec![Line::from(Span::styled(
@@ -202,7 +223,7 @@ fn draw_logs_viewer(f: &mut Frame, app: &App, logs: &crate::tui::app::LogsViewSt
     } else if logs.lines.is_empty() {
         vec![Line::from(Span::styled(
             if logs.loading {
-                format!(" {} Fetching container logs…", theme::spinner(app.tick))
+                format!(" {} Loading logs…", theme::spinner(app.tick))
             } else {
                 "No log output.".to_string()
             },
@@ -212,22 +233,23 @@ fn draw_logs_viewer(f: &mut Frame, app: &App, logs: &crate::tui::app::LogsViewSt
         logs.lines.iter().map(|l| theme::colorize_log_line(l)).collect()
     };
 
-    let visible_height = chunks[0].height as usize;
-    let max_scroll = lines.len().saturating_sub(visible_height);
-    let scroll = (logs.scroll as usize).min(max_scroll) as u16;
+    let visible_height = usize::from(inner.height);
+    let visual_total = if logs.error.is_none() && !logs.lines.is_empty() {
+        wrapped_visual_line_count(&logs.lines, inner.width)
+    } else {
+        lines.len()
+    };
+    let max_scroll = visual_total.saturating_sub(visible_height).min(u16::MAX as usize) as u16;
+    logs.last_max_scroll.set(max_scroll);
+
+    let scroll = if logs.follow_bottom {
+        max_scroll
+    } else {
+        logs.scroll.min(max_scroll)
+    };
 
     let p = Paragraph::new(lines)
         .scroll((scroll, 0))
         .wrap(Wrap { trim: false });
-    f.render_widget(p, chunks[0]);
-
-    let footer = Paragraph::new(theme::hint_line(&[
-        ("j/k", "Scroll"),
-        ("PgUp/PgDn", "Page"),
-        ("g/G", "Top/Bottom"),
-        ("t", "Tail (100/300/1000)"),
-        ("R", "Refresh"),
-        ("Esc", "Close"),
-    ]));
-    f.render_widget(footer, chunks[1]);
+    f.render_widget(p, inner);
 }

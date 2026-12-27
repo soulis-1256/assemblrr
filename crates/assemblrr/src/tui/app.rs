@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
@@ -13,7 +14,7 @@ use tokio::sync::mpsc;
 
 use crate::cli;
 use crate::tui::api::{DaemonClient, WsConnectionEvent};
-use crate::tui::form::{PickerKind, SchemaForm};
+use crate::tui::form::{PickerKind, SchemaForm, TextInput};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
@@ -21,7 +22,7 @@ pub enum Tab {
     Settings,
     Sources,
     Activity,
-    System,
+    Daemon,
 }
 
 impl Tab {
@@ -30,7 +31,7 @@ impl Tab {
         Tab::Settings,
         Tab::Sources,
         Tab::Activity,
-        Tab::System,
+        Tab::Daemon,
     ];
 
     pub fn label(self) -> &'static str {
@@ -39,7 +40,7 @@ impl Tab {
             Tab::Settings => "Settings",
             Tab::Sources => "Sources",
             Tab::Activity => "Activity",
-            Tab::System => "System",
+            Tab::Daemon => "Daemon",
         }
     }
 
@@ -76,7 +77,7 @@ impl Default for ApplyProgressState {
     fn default() -> Self {
         Self {
             phase: "starting".to_string(),
-            message: "Submitting configuration to assemblrr daemon…".to_string(),
+            message: "Saving configuration…".to_string(),
             progress_percent: 5,
             services: BTreeMap::new(),
             warnings: Vec::new(),
@@ -93,6 +94,9 @@ pub struct LogsViewState {
     pub tail: u32,
     pub lines: Vec<String>,
     pub scroll: u16,
+    pub follow_bottom: bool,
+    /// Updated during draw based on wrapped visual lines so scrolling never clips.
+    pub last_max_scroll: Cell<u16>,
     pub loading: bool,
     pub error: Option<String>,
 }
@@ -107,15 +111,18 @@ pub enum SourcesKind {
 pub struct SourcesState {
     pub kind: SourcesKind,
     pub searching: bool,
-    pub query: String,
-    pub cursor: usize,
+    pub indexers_query: TextInput,
+    pub providers_query: TextInput,
+    pub indexers_cursor: usize,
+    pub providers_cursor: usize,
     pub prowlarr_ready: bool,
     pub bazarr_ready: bool,
     pub indexers: Vec<IndexerEntry>,
     pub providers: Vec<SubtitleProviderEntry>,
     pub selected_indexers: Vec<String>,
     pub selected_providers: Vec<String>,
-    pub dirty: bool,
+    pub dirty_indexers: bool,
+    pub dirty_providers: bool,
     pub loaded_indexers: bool,
     pub loaded_providers: bool,
 }
@@ -125,17 +132,75 @@ impl Default for SourcesState {
         Self {
             kind: SourcesKind::Indexers,
             searching: false,
-            query: String::new(),
-            cursor: 0,
+            indexers_query: TextInput::default(),
+            providers_query: TextInput::default(),
+            indexers_cursor: 0,
+            providers_cursor: 0,
             prowlarr_ready: false,
             bazarr_ready: false,
             indexers: Vec::new(),
             providers: Vec::new(),
             selected_indexers: Vec::new(),
             selected_providers: Vec::new(),
-            dirty: false,
+            dirty_indexers: false,
+            dirty_providers: false,
             loaded_indexers: false,
             loaded_providers: false,
+        }
+    }
+}
+
+impl SourcesState {
+    pub fn active_ready(&self) -> bool {
+        match self.kind {
+            SourcesKind::Indexers => self.prowlarr_ready,
+            SourcesKind::SubtitleProviders => self.bazarr_ready,
+        }
+    }
+
+    pub fn active_loaded(&self) -> bool {
+        match self.kind {
+            SourcesKind::Indexers => self.loaded_indexers,
+            SourcesKind::SubtitleProviders => self.loaded_providers,
+        }
+    }
+
+    pub fn active_dirty(&self) -> bool {
+        match self.kind {
+            SourcesKind::Indexers => self.dirty_indexers,
+            SourcesKind::SubtitleProviders => self.dirty_providers,
+        }
+    }
+
+    pub fn has_any_dirty(&self) -> bool {
+        self.dirty_indexers || self.dirty_providers
+    }
+
+    pub fn active_query(&self) -> &TextInput {
+        match self.kind {
+            SourcesKind::Indexers => &self.indexers_query,
+            SourcesKind::SubtitleProviders => &self.providers_query,
+        }
+    }
+
+    pub fn active_query_mut(&mut self) -> &mut TextInput {
+        match self.kind {
+            SourcesKind::Indexers => &mut self.indexers_query,
+            SourcesKind::SubtitleProviders => &mut self.providers_query,
+        }
+    }
+
+    pub fn active_cursor_mut(&mut self) -> &mut usize {
+        match self.kind {
+            SourcesKind::Indexers => &mut self.indexers_cursor,
+            SourcesKind::SubtitleProviders => &mut self.providers_cursor,
+        }
+    }
+
+    pub fn active_len(&self) -> usize {
+        match self.kind {
+            SourcesKind::Indexers => self.indexers.len(),
+            SourcesKind::SubtitleProviders => self.providers.len(),
         }
     }
 }
@@ -149,8 +214,8 @@ pub enum ActivityPane {
 #[derive(Debug, Clone)]
 pub struct LimitsModalState {
     pub focus: usize,
-    pub dl_kib: String,
-    pub ul_kib: String,
+    pub dl_kib: TextInput,
+    pub ul_kib: TextInput,
 }
 
 #[derive(Debug, Clone)]
@@ -159,6 +224,9 @@ pub struct ActivityState {
     pub downloads: Vec<DownloadItem>,
     pub requests: PendingRequestsResponse,
     pub limits: TransferLimits,
+    pub limits_available: bool,
+    pub downloads_error: Option<String>,
+    pub requests_error: Option<String>,
     pub dl_cursor: usize,
     pub req_cursor: usize,
     pub limits_modal: Option<LimitsModalState>,
@@ -172,6 +240,9 @@ impl Default for ActivityState {
             downloads: Vec::new(),
             requests: PendingRequestsResponse::default(),
             limits: TransferLimits::default(),
+            limits_available: false,
+            downloads_error: None,
+            requests_error: None,
             dl_cursor: 0,
             req_cursor: 0,
             limits_modal: None,
@@ -199,6 +270,8 @@ pub enum ConfirmKind {
     StopStack,
     CancelRequest { id: String },
     DiscardSettings,
+    LeaveWizard,
+    QuitWithUnsaved,
 }
 
 #[derive(Debug, Clone)]
@@ -212,13 +285,15 @@ pub struct ConfirmAction {
 pub enum AppMsg {
     HealthLoaded(Result<HealthResponse, String>),
     SetupStatusLoaded(Result<SetupStatus, String>),
+    BrowserOpened(Result<(), String>),
     SchemaLoaded {
+        generation: u64,
         for_wizard: bool,
         replace_id: Option<String>,
         result: Result<SetupSchemaResponse, String>,
     },
     StepVerified {
-        advance_after: bool,
+        generation: u64,
         result: Result<VerifyStepResponse, String>,
     },
     SetupApplyStarted(Result<ApplySetupResponse, String>),
@@ -264,12 +339,18 @@ pub struct App {
     pub mode: Mode,
     pub tab: Tab,
     pub busy_label: Option<String>,
+    busy_since_tick: u64,
+    busy_immediate: bool,
+    pub stack_busy: bool,
     pub toast: Option<Toast>,
     pub show_help: bool,
     pub confirm_modal: Option<ConfirmAction>,
     pub setup_recovery: Option<SetupRecovery>,
     pub show_recovery_modal: bool,
     pub setup_warnings: Vec<String>,
+    wizard_generation: u64,
+    verifying: bool,
+    applying: bool,
     pub wizard_form: Option<SchemaForm>,
     pub settings_form: Option<SchemaForm>,
     pub settings_focus_sidebar: bool,
@@ -307,12 +388,18 @@ impl App {
             mode,
             tab: Tab::Stack,
             busy_label: None,
+            busy_since_tick: 0,
+            busy_immediate: false,
+            stack_busy: false,
             toast: None,
             show_help: false,
             confirm_modal: None,
             setup_recovery: None,
             show_recovery_modal: false,
             setup_warnings: Vec::new(),
+            wizard_generation: 0,
+            verifying: false,
+            applying: false,
             wizard_form: None,
             settings_form: None,
             settings_focus_sidebar: false,
@@ -350,12 +437,91 @@ impl App {
         }
     }
 
+    pub fn set_busy(&mut self, label: impl Into<String>, immediate: bool) {
+        self.busy_label = Some(label.into());
+        self.busy_since_tick = self.tick;
+        self.busy_immediate = immediate;
+    }
+
+    pub fn clear_busy(&mut self) {
+        self.busy_label = None;
+        self.busy_immediate = false;
+    }
+
+    /// Suppresses brief sub-240ms loading indicators on fast local calls so the
+    /// UI never flickers when stepping through the wizard or reloading.
+    pub fn visible_busy_label(&self) -> Option<&str> {
+        let label = self.busy_label.as_deref()?;
+        if self.busy_immediate || self.tick.saturating_sub(self.busy_since_tick) >= 2 {
+            Some(label)
+        } else {
+            None
+        }
+    }
+
     pub fn show_toast(&mut self, message: impl Into<String>, level: ToastLevel) {
+        let duration_ticks = match level {
+            ToastLevel::Info => 40,
+            ToastLevel::Warn | ToastLevel::Error => 70,
+        };
         self.toast = Some(Toast {
             message: message.into(),
             level,
-            expires_at_tick: self.tick.saturating_add(45),
+            expires_at_tick: self.tick.saturating_add(duration_ticks),
         });
+    }
+
+    pub fn has_unsaved_changes(&self) -> bool {
+        self.settings_form.as_ref().is_some_and(SchemaForm::is_dirty) || self.sources.has_any_dirty()
+    }
+
+    pub fn stack_any_active(&self) -> bool {
+        self.stack_status.as_ref().is_some_and(|st| {
+            st.ready_count > 0
+                || st
+                    .services
+                    .iter()
+                    .any(|s| matches!(s.state.as_str(), "running" | "healthy" | "starting"))
+        })
+    }
+
+    pub fn stack_all_ready(&self) -> bool {
+        self.stack_status
+            .as_ref()
+            .is_some_and(|st| st.total_count > 0 && st.ready_count == st.total_count)
+    }
+
+    pub fn stack_any_starting(&self) -> bool {
+        self.stack_status
+            .as_ref()
+            .is_some_and(|st| st.services.iter().any(|s| s.state == "starting"))
+    }
+
+    pub fn service_state(&self, id: &str) -> Option<&str> {
+        self.stack_status
+            .as_ref()?
+            .services
+            .iter()
+            .find(|s| s.id == id)
+            .map(|s| s.state.as_str())
+    }
+
+    pub fn service_ready(&self, id: &str) -> bool {
+        self.stack_status
+            .as_ref()
+            .is_some_and(|st| st.services.iter().any(|s| s.id == id && s.ready))
+    }
+
+    pub fn activity_services_ready(&self) -> bool {
+        self.service_ready("qbittorrent")
+            || self.service_ready("radarr")
+            || self.service_ready("sonarr")
+    }
+
+    pub fn activity_services_starting(&self) -> bool {
+        ["qbittorrent", "radarr", "sonarr", "gluetun"]
+            .iter()
+            .any(|id| self.service_state(id) == Some("starting"))
     }
 
     fn spawn<F>(&self, fut: F)
@@ -384,13 +550,48 @@ impl App {
         self.spawn(async move { AppMsg::SetupStatusLoaded(client.setup_status().await) });
     }
 
+    fn enter_wizard(&mut self, replace_id: Option<String>) {
+        self.cancel_verification();
+        self.mode = Mode::SetupWizard;
+        self.wizard_generation += 1;
+        // Both views use the same schema. Start from its defaults, never the previous draft.
+        self.wizard_form = self
+            .settings_form
+            .as_ref()
+            .filter(|_| replace_id.is_none())
+            .map(|f| SchemaForm::from_schema(f.schema.clone(), false, f.replace_id.clone()));
+        if self.wizard_form.is_none() {
+            self.fetch_schema(true, replace_id);
+        }
+    }
+
+    fn leave_wizard(&mut self) {
+        self.cancel_verification();
+        self.wizard_generation += 1;
+        self.wizard_form = None;
+        self.mode = Mode::Dashboard;
+        if self.stack_status.is_none() {
+            self.fetch_stack_status();
+        }
+    }
+
+    fn cancel_verification(&mut self) {
+        if self.verifying {
+            self.wizard_generation += 1;
+            self.verifying = false;
+            self.clear_busy();
+        }
+    }
+
     fn fetch_schema(&self, for_wizard: bool, replace_id: Option<String>) {
         let Some(client) = self.client.clone() else {
             return;
         };
+        let generation = self.wizard_generation;
         self.spawn(async move {
-            let result = client.setup_schema_cli().await;
+            let result = client.setup_schema().await;
             AppMsg::SchemaLoaded {
+                generation,
                 for_wizard,
                 replace_id,
                 result,
@@ -406,10 +607,22 @@ impl App {
     }
 
     fn trigger_stack_action(&mut self, action: &'static str) {
+        if self.stack_busy {
+            return;
+        }
         let Some(client) = self.client.clone() else {
             return;
         };
-        self.busy_label = Some(format!("Running stack {action}…"));
+        self.stack_busy = true;
+        self.set_busy(
+            match action {
+                "start" => "Starting services…",
+                "stop" => "Stopping services…",
+                "restart" => "Restarting services…",
+                _ => "Updating services…",
+            },
+            true,
+        );
         self.spawn(async move {
             let result = client.stack_action(action).await;
             AppMsg::StackActionDone {
@@ -417,6 +630,30 @@ impl App {
                 result,
             }
         });
+    }
+
+    fn open_selected_service(&mut self) {
+        let Some(service) = self
+            .stack_status
+            .as_ref()
+            .and_then(|s| s.services.get(self.stack_selected))
+        else {
+            self.show_toast("Select a service first", ToastLevel::Warn);
+            return;
+        };
+        let Some(url) = service.ui_url.as_deref() else {
+            self.show_toast("This service has no web UI", ToastLevel::Warn);
+            return;
+        };
+        if std::env::var_os("SSH_CONNECTION").is_some() || std::env::var_os("SSH_TTY").is_some() {
+            self.show_toast(
+                format!("Forward ports via 5:Daemon, then open {url} locally"),
+                ToastLevel::Info,
+            );
+            return;
+        }
+        let url = url.to_owned();
+        self.spawn(async move { AppMsg::BrowserOpened(open_browser(&url).await) });
     }
 
     fn open_selected_service_logs(&mut self) {
@@ -434,6 +671,8 @@ impl App {
             tail: 300,
             lines: Vec::new(),
             scroll: 0,
+            follow_bottom: true,
+            last_max_scroll: Cell::new(0),
             loading: true,
             error: None,
         });
@@ -458,7 +697,7 @@ impl App {
         let Some(client) = self.client.clone() else {
             return;
         };
-        self.busy_label = Some("Loading Prowlarr indexers…".to_string());
+        self.set_busy("Loading indexers…", false);
         self.spawn(async move {
             let result = client.list_indexers(query.as_deref()).await;
             AppMsg::IndexersLoaded {
@@ -472,7 +711,7 @@ impl App {
         let Some(client) = self.client.clone() else {
             return;
         };
-        self.busy_label = Some("Loading Bazarr providers…".to_string());
+        self.set_busy("Loading subtitle providers…", false);
         self.spawn(async move {
             let result = client.list_subtitle_providers(query.as_deref()).await;
             AppMsg::ProvidersLoaded {
@@ -495,6 +734,9 @@ impl App {
     }
 
     fn verify_and_advance_wizard(&mut self) {
+        if self.verifying || self.applying {
+            return;
+        }
         let Some(form) = self.wizard_form.as_mut() else {
             return;
         };
@@ -502,7 +744,6 @@ impl App {
             return;
         };
         let answers = form.submission_answers();
-        // Always run local client-side schema check first for instant feedback
         let local_errs =
             assemblrr_core::setup::validator::validate_answers(&form.schema, &answers, Some(&step.id));
         if !local_errs.is_empty() {
@@ -518,12 +759,14 @@ impl App {
                 self.advance_wizard_step();
                 return;
             };
-            self.busy_label = Some(format!("Verifying {}…", step.title));
+            self.verifying = true;
+            let generation = self.wizard_generation;
+            self.set_busy(format!("Checking {}…", step.title), false);
             let step_id = step.id.clone();
             self.spawn(async move {
                 let result = client.verify_step(&step_id, answers).await;
                 AppMsg::StepVerified {
-                    advance_after: true,
+                    generation,
                     result,
                 }
             });
@@ -540,6 +783,7 @@ impl App {
             form.select_step(form.step_idx + 1);
         } else {
             form.review_step = true;
+            form.review_selected = 0;
             form.banner = None;
         }
     }
@@ -573,7 +817,8 @@ impl App {
         let Some(client) = self.client.clone() else {
             return;
         };
-        self.busy_label = Some("Starting configuration apply…".to_string());
+        self.applying = true;
+        self.set_busy("Applying changes…", true);
         self.spawn(async move {
             let result = client.apply_setup(answers, replace_id).await;
             AppMsg::SetupApplyStarted(result)
@@ -588,7 +833,8 @@ impl App {
             return;
         };
         self.show_recovery_modal = false;
-        self.busy_label = Some("Resuming unfinished changes…".to_string());
+        self.applying = true;
+        self.set_busy("Resuming setup…", true);
         self.spawn(async move {
             let result = client.resume_setup(rec.id).await;
             AppMsg::SetupApplyStarted(result)
@@ -607,7 +853,7 @@ impl App {
                     if !matches!(self.mode, Mode::ApplyProgress(_)) {
                         self.mode = Mode::ApplyProgress(ApplyProgressState {
                             phase: "running".into(),
-                            message: "Setup apply is currently in progress…".into(),
+                            message: "Applying configuration changes…".into(),
                             progress_percent: 15,
                             ..Default::default()
                         });
@@ -618,34 +864,55 @@ impl App {
                 }
             }
             AppMsg::SetupStatusLoaded(Err(_)) => {}
+            AppMsg::BrowserOpened(result) => {
+                if let Err(message) = result {
+                    self.show_toast(message, ToastLevel::Error);
+                }
+            }
             AppMsg::SchemaLoaded {
+                generation,
                 for_wizard,
                 replace_id,
                 result,
             } => {
-                self.busy_label = None;
+                if for_wizard
+                    && (generation != self.wizard_generation
+                        || !matches!(self.mode, Mode::SetupWizard))
+                {
+                    return;
+                }
                 match result {
                     Ok(schema) => {
                         if for_wizard {
-                            self.wizard_form = Some(SchemaForm::from_schema(schema, false, replace_id));
+                            if schema.installed && self.settings_form.is_none() {
+                                self.settings_form = Some(SchemaForm::from_schema(
+                                    schema.clone(),
+                                    true,
+                                    replace_id.clone(),
+                                ));
+                            }
+                            self.wizard_form =
+                                Some(SchemaForm::from_schema(schema, false, replace_id));
                         } else {
-                            self.settings_form = Some(SchemaForm::from_schema(schema, true, replace_id));
+                            self.settings_form =
+                                Some(SchemaForm::from_schema(schema, true, replace_id));
                         }
                     }
-                    Err(e) => self.show_toast(format!("Failed to load schema: {e}"), ToastLevel::Error),
+                    Err(e) => {
+                        self.show_toast(format!("Couldn't load settings: {e}"), ToastLevel::Error)
+                    }
                 }
             }
-            AppMsg::StepVerified {
-                advance_after,
-                result,
-            } => {
-                self.busy_label = None;
+            AppMsg::StepVerified { generation, result } => {
+                if generation != self.wizard_generation || !self.verifying {
+                    return;
+                }
+                self.verifying = false;
+                self.clear_busy();
                 match result {
                     Ok(resp) => {
                         if resp.ok {
-                            if advance_after {
-                                self.advance_wizard_step();
-                            }
+                            self.advance_wizard_step();
                         } else if let Some(form) = self.wizard_form.as_mut() {
                             form.set_field_errors(resp.field_errors);
                             form.banner = Some((resp.message, false));
@@ -659,13 +926,18 @@ impl App {
                 }
             }
             AppMsg::SetupApplyStarted(result) => {
-                self.busy_label = None;
+                self.applying = false;
+                self.clear_busy();
                 match result {
                     Ok(resp) => {
                         if resp.accepted {
                             self.show_recovery_modal = false;
                             self.mode = Mode::ApplyProgress(ApplyProgressState {
-                                message: resp.message,
+                                message: if resp.already_running {
+                                    "Configuration is already being applied…".to_string()
+                                } else {
+                                    "Starting configuration…".to_string()
+                                },
                                 ..Default::default()
                             });
                         }
@@ -686,14 +958,34 @@ impl App {
                 Err(e) => self.show_toast(e, ToastLevel::Error),
             },
             AppMsg::StackActionDone { action, result } => {
-                self.busy_label = None;
+                self.stack_busy = false;
+                self.clear_busy();
                 match result {
                     Ok(res) => {
+                        let any_starting =
+                            res.status.services.iter().any(|s| s.state == "starting");
                         self.stack_status = Some(res.status);
-                        self.show_toast(
-                            format!("Stack {action} completed"),
-                            ToastLevel::Info,
-                        );
+                        let msg = match action.as_str() {
+                            "start" if any_starting => {
+                                "Services starting — waiting for health checks…"
+                            }
+                            "start" => "All services started",
+                            "stop" => "Services stopped",
+                            "restart" if any_starting => {
+                                "Services restarting — waiting for health checks…"
+                            }
+                            "restart" => "Services restarted",
+                            _ => "Done",
+                        };
+                        self.show_toast(msg, ToastLevel::Info);
+                        if action == "stop" {
+                            self.sources.prowlarr_ready = false;
+                            self.sources.bazarr_ready = false;
+                            self.sources.searching = false;
+                            self.activity.limits_available = false;
+                            self.activity.downloads.clear();
+                            self.activity.requests = PendingRequestsResponse::default();
+                        }
                     }
                     Err(e) => self.show_toast(e, ToastLevel::Error),
                 }
@@ -706,8 +998,7 @@ impl App {
                             Ok(resp) => {
                                 logs.error = None;
                                 logs.lines = resp.logs.lines().map(ToOwned::to_owned).collect();
-                                // Jump to bottom on fresh load
-                                logs.scroll = logs.lines.len().saturating_sub(16) as u16;
+                                logs.follow_bottom = true;
                             }
                             Err(e) => logs.error = Some(e),
                         }
@@ -718,36 +1009,45 @@ impl App {
                 sync_selected,
                 result,
             } => {
-                self.busy_label = None;
+                self.clear_busy();
                 match result {
                     Ok(resp) => {
                         self.sources.prowlarr_ready = resp.prowlarr_ready;
-                        if sync_selected {
+                        if !resp.prowlarr_ready {
+                            self.sources.searching = false;
+                        }
+                        if sync_selected && resp.prowlarr_ready {
                             self.sources.selected_indexers = resp
                                 .indexers
                                 .iter()
                                 .filter(|i| i.configured && i.enabled)
                                 .map(|i| i.name.clone())
                                 .collect();
-                            self.sources.dirty = false;
+                            self.sources.dirty_indexers = false;
                         }
                         self.sources.indexers = resp.indexers;
                         self.sources.loaded_indexers = true;
                         if !self.sources.indexers.is_empty() {
-                            self.sources.cursor =
-                                self.sources.cursor.min(self.sources.indexers.len() - 1);
+                            self.sources.indexers_cursor = self
+                                .sources
+                                .indexers_cursor
+                                .min(self.sources.indexers.len() - 1);
                         } else {
-                            self.sources.cursor = 0;
+                            self.sources.indexers_cursor = 0;
                         }
                     }
-                    Err(e) => self.show_toast(e, ToastLevel::Error),
+                    Err(e) => {
+                        self.sources.prowlarr_ready = false;
+                        self.sources.searching = false;
+                        self.show_toast(e, ToastLevel::Error);
+                    }
                 }
             }
             AppMsg::IndexersSaved(result) => {
-                self.busy_label = None;
+                self.clear_busy();
                 match result {
                     Ok(resp) => {
-                        self.sources.dirty = false;
+                        self.sources.dirty_indexers = false;
                         let msg = if resp.warnings.is_empty() {
                             format!(
                                 "Indexers saved ({} enabled, +{} / -{})",
@@ -766,8 +1066,8 @@ impl App {
                                 ToastLevel::Warn
                             },
                         );
-                        let q = (!self.sources.query.trim().is_empty())
-                            .then(|| self.sources.query.clone());
+                        let q = (!self.sources.indexers_query.value.trim().is_empty())
+                            .then(|| self.sources.indexers_query.value.clone());
                         self.fetch_indexers(q, true);
                     }
                     Err(e) => self.show_toast(e, ToastLevel::Error),
@@ -777,71 +1077,115 @@ impl App {
                 sync_selected,
                 result,
             } => {
-                self.busy_label = None;
+                self.clear_busy();
                 match result {
                     Ok(resp) => {
                         self.sources.bazarr_ready = resp.bazarr_ready;
-                        if sync_selected {
+                        if !resp.bazarr_ready {
+                            self.sources.searching = false;
+                        }
+                        if sync_selected && resp.bazarr_ready {
                             self.sources.selected_providers = resp
                                 .providers
                                 .iter()
                                 .filter(|p| p.enabled)
                                 .map(|p| p.name.clone())
                                 .collect();
-                            self.sources.dirty = false;
+                            self.sources.dirty_providers = false;
                         }
                         self.sources.providers = resp.providers;
                         self.sources.loaded_providers = true;
                         if !self.sources.providers.is_empty() {
-                            self.sources.cursor =
-                                self.sources.cursor.min(self.sources.providers.len() - 1);
+                            self.sources.providers_cursor = self
+                                .sources
+                                .providers_cursor
+                                .min(self.sources.providers.len() - 1);
                         } else {
-                            self.sources.cursor = 0;
+                            self.sources.providers_cursor = 0;
                         }
                     }
-                    Err(e) => self.show_toast(e, ToastLevel::Error),
+                    Err(e) => {
+                        self.sources.bazarr_ready = false;
+                        self.sources.searching = false;
+                        self.show_toast(e, ToastLevel::Error);
+                    }
                 }
             }
             AppMsg::ProvidersSaved(result) => {
-                self.busy_label = None;
+                self.clear_busy();
                 match result {
                     Ok(resp) => {
-                        self.sources.dirty = false;
+                        self.sources.dirty_providers = false;
                         self.show_toast(
                             format!("Subtitle providers saved ({} enabled)", resp.enabled_count),
                             ToastLevel::Info,
                         );
-                        let q = (!self.sources.query.trim().is_empty())
-                            .then(|| self.sources.query.clone());
+                        let q = (!self.sources.providers_query.value.trim().is_empty())
+                            .then(|| self.sources.providers_query.value.clone());
                         self.fetch_providers(q, true);
                     }
                     Err(e) => self.show_toast(e, ToastLevel::Error),
                 }
             }
-            AppMsg::DownloadsLoaded(Ok(resp)) => {
-                self.activity.downloads = resp.downloads;
-            }
-            AppMsg::DownloadsLoaded(Err(_)) => {}
-            AppMsg::RequestsLoaded(Ok(resp)) => {
-                self.activity.requests = resp;
-            }
-            AppMsg::RequestsLoaded(Err(_)) => {}
-            AppMsg::LimitsLoaded(Ok(limits)) => {
-                self.activity.limits = limits;
-            }
-            AppMsg::LimitsLoaded(Err(_)) => {}
+            AppMsg::DownloadsLoaded(result) => match result {
+                Ok(resp) => {
+                    self.activity.downloads_error = None;
+                    self.activity.downloads = resp.downloads;
+                    if !self.activity.downloads.is_empty() {
+                        self.activity.dl_cursor = self
+                            .activity
+                            .dl_cursor
+                            .min(self.activity.downloads.len() - 1);
+                    } else {
+                        self.activity.dl_cursor = 0;
+                    }
+                }
+                Err(e) => {
+                    self.activity.downloads.clear();
+                    self.activity.downloads_error = Some(e);
+                }
+            },
+            AppMsg::RequestsLoaded(result) => match result {
+                Ok(resp) => {
+                    self.activity.requests_error = None;
+                    self.activity.requests = resp;
+                    if !self.activity.requests.requests.is_empty() {
+                        self.activity.req_cursor = self
+                            .activity
+                            .req_cursor
+                            .min(self.activity.requests.requests.len() - 1);
+                    } else {
+                        self.activity.req_cursor = 0;
+                    }
+                }
+                Err(e) => {
+                    self.activity.requests = PendingRequestsResponse::default();
+                    self.activity.requests_error = Some(e);
+                }
+            },
+            AppMsg::LimitsLoaded(result) => match result {
+                Ok(limits) => {
+                    self.activity.limits = limits;
+                    self.activity.limits_available = self.service_ready("qbittorrent")
+                        || self.stack_status.is_none();
+                }
+                Err(_) => {
+                    self.activity.limits_available = false;
+                }
+            },
             AppMsg::LimitsSaved(result) => {
-                self.busy_label = None;
+                self.clear_busy();
                 match result {
                     Ok(limits) => {
                         self.activity.limits = limits;
-                        self.show_toast("Transfer speed limits updated", ToastLevel::Info);
+                        self.activity.limits_available = true;
+                        self.show_toast("Speed limits updated", ToastLevel::Info);
                     }
                     Err(e) => self.show_toast(e, ToastLevel::Error),
                 }
             }
             AppMsg::RequestRetried(result) => {
-                self.busy_label = None;
+                self.clear_busy();
                 match result {
                     Ok(res) => {
                         self.show_toast(res.message, ToastLevel::Info);
@@ -851,7 +1195,7 @@ impl App {
                 }
             }
             AppMsg::RequestCancelled(result) => {
-                self.busy_label = None;
+                self.clear_busy();
                 match result {
                     Ok(res) => {
                         self.show_toast(res.message, ToastLevel::Info);
@@ -861,15 +1205,15 @@ impl App {
                 }
             }
             AppMsg::DaemonServiceChanged { installed, result } => {
-                self.busy_label = None;
+                self.clear_busy();
                 match result {
                     Ok(()) => {
                         self.daemon_service_installed = installed;
                         self.show_toast(
                             if installed {
-                                "Installed user auto-start daemon service"
+                                "Auto-start enabled"
                             } else {
-                                "Removed user auto-start daemon service"
+                                "Auto-start removed (daemon kept running)"
                             },
                             ToastLevel::Info,
                         );
@@ -923,9 +1267,9 @@ impl App {
                     p.progress_percent = 100;
                     p.phase = "complete".into();
                     p.message = if warnings.is_empty() {
-                        "Configuration applied and stack is ready.".into()
+                        "Everything is configured and ready.".into()
                     } else {
-                        format!("Applied with {} warning(s).", warnings.len())
+                        format!("Finished with {} warning(s).", warnings.len())
                     };
                     p.warnings = warnings;
                 }
@@ -937,30 +1281,86 @@ impl App {
                 self.fetch_health();
                 self.fetch_setup_status();
                 self.fetch_stack_status();
+                self.settings_form = None;
+                self.wizard_form = None;
                 self.fetch_schema(false, None);
             }
             WsEvent::SetupError { message } => {
                 if let Mode::ApplyProgress(p) = &mut self.mode {
                     p.error = Some(message.clone());
-                    p.message = "Setup apply failed.".into();
+                    p.message = "Couldn't finish applying configuration.".into();
                 }
                 self.show_toast(message, ToastLevel::Error);
                 self.fetch_setup_status();
             }
-            WsEvent::StackHealth { services } => {
+            WsEvent::StackHealth {
+                services,
+                health_issues,
+            } => {
+                let prev_prowlarr_ready = self.service_ready("prowlarr");
+                let prev_bazarr_ready = self.service_ready("bazarr");
+                let prev_qbit_ready = self.service_ready("qbittorrent");
+
                 let ready_count = services.iter().filter(|s| s.ready).count();
                 let total_count = services.len();
+                let now_prowlarr_ready = services.iter().any(|s| s.id == "prowlarr" && s.ready);
+                let now_bazarr_ready = services.iter().any(|s| s.id == "bazarr" && s.ready);
+                let now_qbit_ready = services.iter().any(|s| s.id == "qbittorrent" && s.ready);
+
                 if let Some(st) = self.stack_status.as_mut() {
                     st.services = services;
                     st.ready_count = ready_count;
                     st.total_count = total_count;
+                    st.health_issues = health_issues;
+                }
+
+                // Auto-reload Sources when Prowlarr or Bazarr finishes starting
+                if !now_prowlarr_ready {
+                    self.sources.prowlarr_ready = false;
+                    if self.sources.kind == SourcesKind::Indexers {
+                        self.sources.searching = false;
+                    }
+                } else if !prev_prowlarr_ready
+                    && (self.tab == Tab::Sources || self.sources.loaded_indexers)
+                {
+                    let q = (!self.sources.indexers_query.value.trim().is_empty())
+                        .then(|| self.sources.indexers_query.value.clone());
+                    let sync = !self.sources.dirty_indexers;
+                    self.fetch_indexers(q, sync);
+                }
+
+                if !now_bazarr_ready {
+                    self.sources.bazarr_ready = false;
+                    if self.sources.kind == SourcesKind::SubtitleProviders {
+                        self.sources.searching = false;
+                    }
+                } else if !prev_bazarr_ready
+                    && (self.tab == Tab::Sources || self.sources.loaded_providers)
+                {
+                    let q = (!self.sources.providers_query.value.trim().is_empty())
+                        .then(|| self.sources.providers_query.value.clone());
+                    let sync = !self.sources.dirty_providers;
+                    self.fetch_providers(q, sync);
+                }
+
+                // Auto-reload Activity when qBittorrent / *arr comes back online
+                if !now_qbit_ready {
+                    self.activity.limits_available = false;
+                } else if !prev_qbit_ready && (self.tab == Tab::Activity || self.activity.loaded) {
+                    self.fetch_activity();
                 }
             }
             WsEvent::DownloadProgress { downloads } => {
+                self.activity.downloads_error = None;
                 self.activity.downloads = downloads;
             }
+            WsEvent::LibraryChanged {} => {
+                if self.activity.loaded {
+                    self.fetch_activity();
+                }
+            }
             WsEvent::MediaReady { title, .. } => {
-                self.show_toast(format!("Ready in Jellyfin: {title}"), ToastLevel::Info);
+                self.show_toast(format!("Ready to watch: {title}"), ToastLevel::Info);
                 if self.activity.loaded {
                     self.fetch_activity();
                 }
@@ -969,21 +1369,25 @@ impl App {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) {
-        // Always allow Ctrl+C to quit cleanly
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
-            self.should_quit = true;
+            self.request_quit();
             return;
         }
 
-        // Help modal takes top priority
+        if self.applying {
+            return;
+        }
+
         if self.show_help {
-            if matches!(key.code, KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q')) {
+            if matches!(
+                key.code,
+                KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q')
+            ) {
                 self.show_help = false;
             }
             return;
         }
 
-        // Confirmation modal
         if let Some(confirm) = self.confirm_modal.clone() {
             match key.code {
                 KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
@@ -998,7 +1402,6 @@ impl App {
             return;
         }
 
-        // Interrupted changes recovery modal
         if self.show_recovery_modal && self.setup_recovery.is_some() {
             match key.code {
                 KeyCode::Char('r') | KeyCode::Char('R') | KeyCode::Enter => {
@@ -1013,8 +1416,7 @@ impl App {
                         self.tab = Tab::Settings;
                         self.fetch_schema(false, id);
                     } else {
-                        self.mode = Mode::SetupWizard;
-                        self.fetch_schema(true, id);
+                        self.enter_wizard(id);
                     }
                 }
                 KeyCode::Esc => {
@@ -1032,12 +1434,27 @@ impl App {
         }
     }
 
+    fn request_quit(&mut self) {
+        if self.has_unsaved_changes()
+            || (matches!(self.mode, Mode::SetupWizard)
+                && self.wizard_form.as_ref().is_some_and(SchemaForm::is_dirty))
+        {
+            self.confirm_modal = Some(ConfirmAction {
+                title: "Unsaved Changes".into(),
+                prompt: "You have unsaved changes. Quit without saving?".into(),
+                kind: ConfirmKind::QuitWithUnsaved,
+            });
+        } else {
+            self.should_quit = true;
+        }
+    }
+
     fn execute_confirm(&mut self, kind: ConfirmKind) {
         match kind {
             ConfirmKind::StopStack => self.trigger_stack_action("stop"),
             ConfirmKind::CancelRequest { id } => {
                 if let Some(client) = self.client.clone() {
-                    self.busy_label = Some("Cancelling…".to_string());
+                    self.set_busy("Cancelling…", true);
                     self.spawn(async move {
                         AppMsg::RequestCancelled(client.cancel_request(&id).await)
                     });
@@ -1049,6 +1466,10 @@ impl App {
                     self.show_toast("Discarded unsaved changes", ToastLevel::Info);
                 }
             }
+            ConfirmKind::LeaveWizard => self.leave_wizard(),
+            ConfirmKind::QuitWithUnsaved => {
+                self.should_quit = true;
+            }
         }
     }
 
@@ -1058,7 +1479,7 @@ impl App {
             _ => return,
         };
         match key.code {
-            KeyCode::Char('q') => self.should_quit = true,
+            KeyCode::Char('q') => self.request_quit(),
             KeyCode::Char('?') => self.show_help = true,
             KeyCode::Enter | KeyCode::Esc if done || has_error => {
                 if self.health.as_ref().is_some_and(|h| h.installed) || done {
@@ -1066,7 +1487,7 @@ impl App {
                     self.tab = Tab::Stack;
                     self.fetch_stack_status();
                 } else {
-                    self.mode = Mode::SetupWizard;
+                    self.enter_wizard(self.setup_recovery.as_ref().map(|r| r.id.clone()));
                 }
             }
             KeyCode::Char('r') if has_error && self.setup_recovery.is_some() => {
@@ -1079,16 +1500,72 @@ impl App {
                     self.tab = Tab::Settings;
                     self.fetch_schema(false, id);
                 } else {
-                    self.mode = Mode::SetupWizard;
-                    self.fetch_schema(true, id);
+                    self.enter_wizard(id);
                 }
             }
             _ => {}
         }
     }
 
+    fn handle_text_input_key(input: &mut TextInput, key: KeyEvent, digits_only: bool) -> bool {
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            match key.code {
+                KeyCode::Char('a') => {
+                    input.move_home();
+                    return true;
+                }
+                KeyCode::Char('e') => {
+                    input.move_end();
+                    return true;
+                }
+                KeyCode::Char('u') => {
+                    input.clear_to_start();
+                    return true;
+                }
+                KeyCode::Char('w') => {
+                    input.delete_word_back();
+                    return true;
+                }
+                _ => return false,
+            }
+        }
+        match key.code {
+            KeyCode::Left => {
+                input.move_left();
+                true
+            }
+            KeyCode::Right => {
+                input.move_right();
+                true
+            }
+            KeyCode::Home => {
+                input.move_home();
+                true
+            }
+            KeyCode::End => {
+                input.move_end();
+                true
+            }
+            KeyCode::Backspace => {
+                input.backspace();
+                true
+            }
+            KeyCode::Delete => {
+                input.delete();
+                true
+            }
+            KeyCode::Char(c)
+                if !key.modifiers.contains(KeyModifiers::ALT)
+                    && (!digits_only || c.is_ascii_digit()) =>
+            {
+                input.insert_char(c);
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn handle_form_input(form: &mut SchemaForm, key: KeyEvent) -> bool {
-        // Active modal picker
         if let Some((kind, _)) = form.picker.clone() {
             match key.code {
                 KeyCode::Esc => form.picker = None,
@@ -1107,7 +1584,6 @@ impl App {
             return true;
         }
 
-        // Active inline text editing
         if form.editing_text {
             if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('r') {
                 form.reveal_secret = !form.reveal_secret;
@@ -1116,16 +1592,9 @@ impl App {
             match key.code {
                 KeyCode::Enter => form.commit_text_edit(),
                 KeyCode::Esc => form.cancel_text_edit(),
-                KeyCode::Backspace => {
-                    form.text_buf.pop();
+                _ => {
+                    let _ = Self::handle_text_input_key(&mut form.text_input, key, false);
                 }
-                KeyCode::Char(c)
-                    if !key.modifiers.contains(KeyModifiers::CONTROL)
-                        && !key.modifiers.contains(KeyModifiers::ALT) =>
-                {
-                    form.text_buf.push(c);
-                }
-                _ => {}
             }
             return true;
         }
@@ -1138,35 +1607,69 @@ impl App {
             if Self::handle_form_input(form, key) {
                 return;
             }
+        }
+        // Handle navigation before dispatching to individual steps, including Review.
+        match key.code {
+            KeyCode::Char('q') => return self.request_quit(),
+            KeyCode::Char('?') => {
+                self.show_help = true;
+                return;
+            }
+            KeyCode::Esc => {
+                if !self.health.as_ref().is_some_and(|h| h.installed) {
+                    return self.request_quit();
+                }
+                if self.wizard_form.as_ref().is_some_and(SchemaForm::is_dirty) {
+                    self.confirm_modal = Some(ConfirmAction {
+                        title: "Leave Setup".into(),
+                        prompt: "Discard setup edits and return to the dashboard?".into(),
+                        kind: ConfirmKind::LeaveWizard,
+                    });
+                } else {
+                    self.leave_wizard();
+                }
+                return;
+            }
+            KeyCode::Char('p')
+            | KeyCode::BackTab
+            | KeyCode::Backspace
+            | KeyCode::Left
+            | KeyCode::Char('h') => {
+                self.cancel_verification();
+                if let Some(f) = self.wizard_form.as_mut() {
+                    if f.review_step {
+                        f.review_step = false;
+                    } else if f.step_idx > 0 {
+                        f.select_step(f.step_idx - 1);
+                    }
+                }
+                return;
+            }
+            KeyCode::Char('R') if self.wizard_form.is_none() => {
+                self.enter_wizard(self.setup_recovery.as_ref().map(|r| r.id.clone()));
+                return;
+            }
+            _ if self.verifying => return,
+            _ => {}
+        }
+
+        if let Some(form) = self.wizard_form.as_mut() {
             if form.review_step {
                 match key.code {
-                    KeyCode::Char('q') => self.should_quit = true,
-                    KeyCode::Char('?') => self.show_help = true,
+                    KeyCode::Down | KeyCode::Char('j') => form.move_review(1),
+                    KeyCode::Up | KeyCode::Char('k') => form.move_review(-1),
                     KeyCode::Enter => self.submit_form(true),
-                    KeyCode::Char('p') | KeyCode::Backspace | KeyCode::Esc | KeyCode::Left => {
-                        form.review_step = false;
-                    }
                     _ => {}
                 }
                 return;
             }
-        }
-
-        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('r') {
-            if let Some(form) = self.wizard_form.as_mut() {
+            if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('r') {
                 form.reveal_secret = !form.reveal_secret;
+                return;
             }
-            return;
         }
 
         match key.code {
-            KeyCode::Char('q') => self.should_quit = true,
-            KeyCode::Char('?') => self.show_help = true,
-            KeyCode::Esc => {
-                if self.health.as_ref().is_some_and(|h| h.installed) {
-                    self.mode = Mode::Dashboard;
-                }
-            }
             KeyCode::Down | KeyCode::Char('j') => {
                 if let Some(f) = self.wizard_form.as_mut() {
                     f.move_field(1);
@@ -1175,16 +1678,6 @@ impl App {
             KeyCode::Up | KeyCode::Char('k') => {
                 if let Some(f) = self.wizard_form.as_mut() {
                     f.move_field(-1);
-                }
-            }
-            KeyCode::Left => {
-                if let Some(f) = self.wizard_form.as_mut() {
-                    f.cycle_select_inline(-1);
-                }
-            }
-            KeyCode::Right => {
-                if let Some(f) = self.wizard_form.as_mut() {
-                    f.cycle_select_inline(1);
                 }
             }
             KeyCode::Enter | KeyCode::Char(' ') => {
@@ -1201,24 +1694,21 @@ impl App {
             KeyCode::Char('d') => {
                 if let Some(f) = self.wizard_form.as_mut() {
                     if !f.open_disk_picker() {
-                        self.show_toast("No mounted disks detected on this step", ToastLevel::Warn);
+                        self.show_toast(
+                            "Select Media Library Path to pick a mounted disk",
+                            ToastLevel::Warn,
+                        );
                     }
                 }
             }
-            KeyCode::Char('n') | KeyCode::Tab => self.verify_and_advance_wizard(),
-            KeyCode::Char('p') | KeyCode::BackTab => {
-                if let Some(f) = self.wizard_form.as_mut() {
-                    if f.step_idx > 0 {
-                        f.select_step(f.step_idx - 1);
-                    }
-                }
+            KeyCode::Char('n') | KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') => {
+                self.verify_and_advance_wizard()
             }
             _ => {}
         }
     }
 
     fn handle_dashboard_key(&mut self, key: KeyEvent) {
-        // Intercept modal/text input states inside active tabs BEFORE global shortcuts
         if self.tab == Tab::Stack && self.logs_view.is_some() {
             self.handle_logs_key(key);
             return;
@@ -1239,22 +1729,29 @@ impl App {
             return;
         }
 
-        // Global Dashboard shortcuts
+        // Global Dashboard shortcuts (Tab/Shift+Tab are reserved for sub-menus & panes!)
         match key.code {
             KeyCode::Char('q') => {
-                self.should_quit = true;
+                self.request_quit();
                 return;
             }
             KeyCode::Char('?') => {
                 self.show_help = true;
                 return;
             }
-            KeyCode::Tab => {
-                self.switch_tab(self.tab.next());
-                return;
-            }
-            KeyCode::BackTab => {
-                self.switch_tab(self.tab.prev());
+            KeyCode::Char('w') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                if self
+                    .settings_form
+                    .as_ref()
+                    .is_some_and(SchemaForm::is_dirty)
+                {
+                    self.show_toast(
+                        "Apply or discard your Settings edits before setup",
+                        ToastLevel::Warn,
+                    );
+                } else {
+                    self.enter_wizard(self.setup_recovery.as_ref().map(|r| r.id.clone()));
+                }
                 return;
             }
             KeyCode::Char('1') => {
@@ -1274,7 +1771,15 @@ impl App {
                 return;
             }
             KeyCode::Char('5') => {
-                self.switch_tab(Tab::System);
+                self.switch_tab(Tab::Daemon);
+                return;
+            }
+            KeyCode::Char('[') => {
+                self.switch_tab(self.tab.prev());
+                return;
+            }
+            KeyCode::Char(']') => {
+                self.switch_tab(self.tab.next());
                 return;
             }
             _ => {}
@@ -1285,7 +1790,7 @@ impl App {
             Tab::Settings => self.handle_settings_key(key),
             Tab::Sources => self.handle_sources_key(key),
             Tab::Activity => self.handle_activity_key(key),
-            Tab::System => self.handle_system_key(key),
+            Tab::Daemon => self.handle_daemon_key(key),
         }
     }
 
@@ -1299,16 +1804,26 @@ impl App {
                 }
             }
             Tab::Sources => match self.sources.kind {
-                SourcesKind::Indexers if !self.sources.loaded_indexers => {
-                    self.fetch_indexers(None, true);
+                SourcesKind::Indexers
+                    if !self.sources.loaded_indexers || !self.sources.prowlarr_ready =>
+                {
+                    let q = (!self.sources.indexers_query.value.trim().is_empty())
+                        .then(|| self.sources.indexers_query.value.clone());
+                    let sync = !self.sources.dirty_indexers;
+                    self.fetch_indexers(q, sync);
                 }
-                SourcesKind::SubtitleProviders if !self.sources.loaded_providers => {
-                    self.fetch_providers(None, true);
+                SourcesKind::SubtitleProviders
+                    if !self.sources.loaded_providers || !self.sources.bazarr_ready =>
+                {
+                    let q = (!self.sources.providers_query.value.trim().is_empty())
+                        .then(|| self.sources.providers_query.value.clone());
+                    let sync = !self.sources.dirty_providers;
+                    self.fetch_providers(q, sync);
                 }
                 _ => {}
             },
             Tab::Activity => self.fetch_activity(),
-            Tab::System => {
+            Tab::Daemon => {
                 self.daemon_service_installed = cli::daemon_service_installed();
                 self.fetch_health();
             }
@@ -1332,20 +1847,30 @@ impl App {
                     }
                 }
             }
-            KeyCode::Enter | KeyCode::Char('l') => self.open_selected_service_logs(),
-            KeyCode::Char('s') => self.trigger_stack_action("start"),
-            KeyCode::Char('x') => {
-                self.confirm_modal = Some(ConfirmAction {
-                    title: "Stop Stack".into(),
-                    prompt: "Stop all Docker Compose containers? (The daemon will stay running.)"
-                        .into(),
-                    kind: ConfirmKind::StopStack,
-                });
+            KeyCode::Enter => self.open_selected_service_logs(),
+            KeyCode::Char('o') => self.open_selected_service(),
+            KeyCode::Char('s') => {
+                if !self.stack_busy && !self.stack_all_ready() {
+                    self.trigger_stack_action("start");
+                }
             }
-            KeyCode::Char('r') => self.trigger_stack_action("restart"),
+            KeyCode::Char('x') => {
+                if !self.stack_busy && self.stack_any_active() {
+                    self.confirm_modal = Some(ConfirmAction {
+                        title: "Stop Services".into(),
+                        prompt: "Stop all media services? (The daemon will stay running.)".into(),
+                        kind: ConfirmKind::StopStack,
+                    });
+                }
+            }
+            KeyCode::Char('r') => {
+                if !self.stack_busy && self.stack_any_active() {
+                    self.trigger_stack_action("restart");
+                }
+            }
             KeyCode::Char('R') => {
                 self.fetch_stack_status();
-                self.show_toast("Refreshing stack status…", ToastLevel::Info);
+                self.show_toast("Refreshing service status…", ToastLevel::Info);
             }
             _ => {}
         }
@@ -1358,20 +1883,52 @@ impl App {
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => self.logs_view = None,
             KeyCode::Down | KeyCode::Char('j') => {
-                logs.scroll = logs.scroll.saturating_add(1);
+                let max = logs.last_max_scroll.get();
+                if logs.follow_bottom {
+                    logs.scroll = max;
+                } else {
+                    logs.scroll = logs.scroll.saturating_add(1).min(max);
+                    if logs.scroll >= max {
+                        logs.follow_bottom = true;
+                    }
+                }
             }
             KeyCode::Up | KeyCode::Char('k') => {
-                logs.scroll = logs.scroll.saturating_sub(1);
+                let max = logs.last_max_scroll.get();
+                if logs.follow_bottom {
+                    logs.follow_bottom = false;
+                    logs.scroll = max.saturating_sub(1);
+                } else {
+                    logs.scroll = logs.scroll.saturating_sub(1);
+                }
             }
             KeyCode::PageDown => {
-                logs.scroll = logs.scroll.saturating_add(15);
+                let max = logs.last_max_scroll.get();
+                if logs.follow_bottom {
+                    logs.scroll = max;
+                } else {
+                    logs.scroll = logs.scroll.saturating_add(15).min(max);
+                    if logs.scroll >= max {
+                        logs.follow_bottom = true;
+                    }
+                }
             }
             KeyCode::PageUp => {
-                logs.scroll = logs.scroll.saturating_sub(15);
+                let max = logs.last_max_scroll.get();
+                if logs.follow_bottom {
+                    logs.follow_bottom = false;
+                    logs.scroll = max.saturating_sub(15);
+                } else {
+                    logs.scroll = logs.scroll.saturating_sub(15);
+                }
             }
-            KeyCode::Char('g') => logs.scroll = 0,
+            KeyCode::Char('g') => {
+                logs.follow_bottom = false;
+                logs.scroll = 0;
+            }
             KeyCode::Char('G') => {
-                logs.scroll = logs.lines.len().saturating_sub(16) as u16;
+                logs.follow_bottom = true;
+                logs.scroll = logs.last_max_scroll.get();
             }
             KeyCode::Char('t') => {
                 logs.tail = match logs.tail {
@@ -1396,7 +1953,15 @@ impl App {
 
     fn handle_settings_key(&mut self, key: KeyEvent) {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('s') {
-            self.submit_form(false);
+            if self
+                .settings_form
+                .as_ref()
+                .is_some_and(|f| f.is_dirty() || f.replace_id.is_some())
+            {
+                self.submit_form(false);
+            } else {
+                self.show_toast("No changes to save", ToastLevel::Info);
+            }
             return;
         }
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('r') {
@@ -1407,24 +1972,15 @@ impl App {
         }
 
         match key.code {
-            KeyCode::Char('[') => {
-                if let Some(f) = self.settings_form.as_mut() {
-                    let len = f.schema.steps.len();
-                    if len > 0 {
-                        f.select_step((f.step_idx + len - 1) % len);
-                    }
-                }
+            KeyCode::Left | KeyCode::Char('h') => {
+                self.settings_focus_sidebar = true;
             }
-            KeyCode::Char(']') => {
-                if let Some(f) = self.settings_form.as_mut() {
-                    let len = f.schema.steps.len();
-                    if len > 0 {
-                        f.select_step((f.step_idx + 1) % len);
-                    }
-                }
+            KeyCode::Right | KeyCode::Char('l') => {
+                self.settings_focus_sidebar = false;
             }
-            KeyCode::Char('h') => self.settings_focus_sidebar = true,
-            KeyCode::Char('l') => self.settings_focus_sidebar = false,
+            KeyCode::Tab | KeyCode::BackTab => {
+                self.settings_focus_sidebar = !self.settings_focus_sidebar;
+            }
             KeyCode::Down | KeyCode::Char('j') => {
                 if let Some(f) = self.settings_form.as_mut() {
                     if self.settings_focus_sidebar {
@@ -1449,20 +2005,6 @@ impl App {
                     }
                 }
             }
-            KeyCode::Left => {
-                if !self.settings_focus_sidebar {
-                    if let Some(f) = self.settings_form.as_mut() {
-                        f.cycle_select_inline(-1);
-                    }
-                }
-            }
-            KeyCode::Right => {
-                if self.settings_focus_sidebar {
-                    self.settings_focus_sidebar = false;
-                } else if let Some(f) = self.settings_form.as_mut() {
-                    f.cycle_select_inline(1);
-                }
-            }
             KeyCode::Enter | KeyCode::Char(' ') => {
                 if self.settings_focus_sidebar {
                     self.settings_focus_sidebar = false;
@@ -1470,23 +2012,39 @@ impl App {
                     f.start_edit_selected();
                 }
             }
-            KeyCode::Char('d') => {
+            KeyCode::Char('d') if !self.settings_focus_sidebar => {
                 if let Some(f) = self.settings_form.as_mut() {
                     let _ = f.open_disk_picker();
                 }
             }
             KeyCode::Char('D') => {
-                if self.settings_form.as_ref().is_some_and(SchemaForm::is_dirty) {
+                if self
+                    .settings_form
+                    .as_ref()
+                    .is_some_and(SchemaForm::is_dirty)
+                {
                     self.confirm_modal = Some(ConfirmAction {
                         title: "Discard Changes".into(),
-                        prompt: "Revert all unsaved settings edits back to loaded values?".into(),
+                        prompt: "Revert all unsaved settings changes?".into(),
                         kind: ConfirmKind::DiscardSettings,
                     });
                 }
             }
             KeyCode::Char('R') => {
-                self.fetch_schema(false, None);
-                self.show_toast("Reloaded settings schema", ToastLevel::Info);
+                if self
+                    .settings_form
+                    .as_ref()
+                    .is_some_and(SchemaForm::is_dirty)
+                {
+                    self.show_toast("Apply or discard edits before refreshing", ToastLevel::Warn);
+                } else {
+                    let id = self
+                        .settings_form
+                        .as_ref()
+                        .and_then(|f| f.replace_id.clone());
+                    self.settings_form = None;
+                    self.fetch_schema(false, id);
+                }
             }
             _ => {}
         }
@@ -1499,90 +2057,128 @@ impl App {
             }
             KeyCode::Enter => {
                 self.sources.searching = false;
-                let q = (!self.sources.query.trim().is_empty())
-                    .then(|| self.sources.query.clone());
+                let q_str = self.sources.active_query().value.trim().to_string();
+                let q = (!q_str.is_empty()).then_some(q_str);
                 match self.sources.kind {
                     SourcesKind::Indexers => self.fetch_indexers(q, false),
                     SourcesKind::SubtitleProviders => self.fetch_providers(q, false),
                 }
             }
-            KeyCode::Backspace => {
-                self.sources.query.pop();
+            _ => {
+                let _ = Self::handle_text_input_key(self.sources.active_query_mut(), key, false);
             }
-            KeyCode::Char(c)
-                if !key.modifiers.contains(KeyModifiers::CONTROL)
-                    && !key.modifiers.contains(KeyModifiers::ALT) =>
-            {
-                self.sources.query.push(c);
+        }
+    }
+
+    fn switch_sources_kind(&mut self, next: SourcesKind) {
+        if self.sources.kind == next {
+            return;
+        }
+        self.sources.kind = next;
+        self.sources.searching = false;
+        match next {
+            SourcesKind::Indexers => {
+                if !self.sources.loaded_indexers || !self.sources.prowlarr_ready {
+                    let q = (!self.sources.indexers_query.value.trim().is_empty())
+                        .then(|| self.sources.indexers_query.value.clone());
+                    let sync = !self.sources.dirty_indexers;
+                    self.fetch_indexers(q, sync);
+                }
             }
-            _ => {}
+            SourcesKind::SubtitleProviders => {
+                if !self.sources.loaded_providers || !self.sources.bazarr_ready {
+                    let q = (!self.sources.providers_query.value.trim().is_empty())
+                        .then(|| self.sources.providers_query.value.clone());
+                    let sync = !self.sources.dirty_providers;
+                    self.fetch_providers(q, sync);
+                }
+            }
         }
     }
 
     fn handle_sources_key(&mut self, key: KeyEvent) {
-        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('s') {
-            self.save_sources();
+        // Sub-menu navigation always works regardless of whether Prowlarr/Bazarr is ready
+        match key.code {
+            KeyCode::Left | KeyCode::Char('h') => {
+                self.switch_sources_kind(SourcesKind::Indexers);
+                return;
+            }
+            KeyCode::Right | KeyCode::Char('l') => {
+                self.switch_sources_kind(SourcesKind::SubtitleProviders);
+                return;
+            }
+            KeyCode::Tab | KeyCode::BackTab => {
+                let next = match self.sources.kind {
+                    SourcesKind::Indexers => SourcesKind::SubtitleProviders,
+                    SourcesKind::SubtitleProviders => SourcesKind::Indexers,
+                };
+                self.switch_sources_kind(next);
+                return;
+            }
+            KeyCode::Char('R') => {
+                let q_str = self.sources.active_query().value.trim().to_string();
+                let q = (!q_str.is_empty()).then_some(q_str);
+                let sync = !self.sources.active_dirty();
+                match self.sources.kind {
+                    SourcesKind::Indexers => self.fetch_indexers(q, sync),
+                    SourcesKind::SubtitleProviders => self.fetch_providers(q, sync),
+                }
+                return;
+            }
+            _ => {}
+        }
+
+        // Guard every interactive source action when the backing service isn't ready
+        if !self.sources.active_ready() {
+            if key.code == KeyCode::Char('s') && !self.stack_busy && !self.stack_all_ready() {
+                self.trigger_stack_action("start");
+            }
             return;
         }
+
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('s') {
+            if self.sources.active_dirty() {
+                self.save_sources();
+            } else {
+                self.show_toast("No changes to save", ToastLevel::Info);
+            }
+            return;
+        }
+
         match key.code {
-            KeyCode::Char('i') => {
-                self.sources.kind = SourcesKind::Indexers;
-                self.sources.cursor = 0;
-                self.sources.query.clear();
-                self.fetch_indexers(None, !self.sources.loaded_indexers);
-            }
-            KeyCode::Char('b') => {
-                self.sources.kind = SourcesKind::SubtitleProviders;
-                self.sources.cursor = 0;
-                self.sources.query.clear();
-                self.fetch_providers(None, !self.sources.loaded_providers);
-            }
             KeyCode::Char('/') => {
                 self.sources.searching = true;
             }
-            KeyCode::Char('c') => {
-                self.sources.query.clear();
+            KeyCode::Char('c') if !self.sources.active_query().value.is_empty() => {
+                self.sources.active_query_mut().clear();
                 match self.sources.kind {
                     SourcesKind::Indexers => self.fetch_indexers(None, false),
                     SourcesKind::SubtitleProviders => self.fetch_providers(None, false),
                 }
             }
             KeyCode::Down | KeyCode::Char('j') => {
-                let len = self.sources_len();
+                let len = self.sources.active_len();
                 if len > 0 {
-                    self.sources.cursor = (self.sources.cursor + 1) % len;
+                    let cur = self.sources.active_cursor_mut();
+                    *cur = (*cur + 1) % len;
                 }
             }
             KeyCode::Up | KeyCode::Char('k') => {
-                let len = self.sources_len();
+                let len = self.sources.active_len();
                 if len > 0 {
-                    self.sources.cursor = (self.sources.cursor + len - 1) % len;
+                    let cur = self.sources.active_cursor_mut();
+                    *cur = (*cur + len - 1) % len;
                 }
             }
             KeyCode::Char(' ') | KeyCode::Enter => self.toggle_current_source(),
-            KeyCode::Char('R') => {
-                let q = (!self.sources.query.trim().is_empty())
-                    .then(|| self.sources.query.clone());
-                match self.sources.kind {
-                    SourcesKind::Indexers => self.fetch_indexers(q, true),
-                    SourcesKind::SubtitleProviders => self.fetch_providers(q, true),
-                }
-            }
             _ => {}
-        }
-    }
-
-    fn sources_len(&self) -> usize {
-        match self.sources.kind {
-            SourcesKind::Indexers => self.sources.indexers.len(),
-            SourcesKind::SubtitleProviders => self.sources.providers.len(),
         }
     }
 
     fn toggle_current_source(&mut self) {
         match self.sources.kind {
             SourcesKind::Indexers => {
-                let Some(entry) = self.sources.indexers.get(self.sources.cursor) else {
+                let Some(entry) = self.sources.indexers.get(self.sources.indexers_cursor) else {
                     return;
                 };
                 if let Some(pos) = self
@@ -1595,10 +2191,10 @@ impl App {
                 } else {
                     self.sources.selected_indexers.push(entry.name.clone());
                 }
-                self.sources.dirty = true;
+                self.sources.dirty_indexers = true;
             }
             SourcesKind::SubtitleProviders => {
-                let Some(entry) = self.sources.providers.get(self.sources.cursor) else {
+                let Some(entry) = self.sources.providers.get(self.sources.providers_cursor) else {
                     return;
                 };
                 if let Some(pos) = self
@@ -1611,7 +2207,7 @@ impl App {
                 } else {
                     self.sources.selected_providers.push(entry.name.clone());
                 }
-                self.sources.dirty = true;
+                self.sources.dirty_providers = true;
             }
         }
     }
@@ -1623,14 +2219,14 @@ impl App {
         match self.sources.kind {
             SourcesKind::Indexers => {
                 let selected = self.sources.selected_indexers.clone();
-                self.busy_label = Some("Syncing Prowlarr indexers…".to_string());
+                self.set_busy("Saving indexers…", true);
                 self.spawn(async move {
                     AppMsg::IndexersSaved(client.update_indexers(selected).await)
                 });
             }
             SourcesKind::SubtitleProviders => {
                 let selected = self.sources.selected_providers.clone();
-                self.busy_label = Some("Saving Bazarr subtitle providers…".to_string());
+                self.set_busy("Saving subtitle providers…", true);
                 self.spawn(async move {
                     AppMsg::ProvidersSaved(client.update_subtitle_providers(selected).await)
                 });
@@ -1639,18 +2235,40 @@ impl App {
     }
 
     fn handle_activity_key(&mut self, key: KeyEvent) {
+        if key.code == KeyCode::Char('R') {
+            self.fetch_activity();
+            self.show_toast("Refreshing activity…", ToastLevel::Info);
+            return;
+        }
+
+        if !self.activity_services_ready() && self.stack_status.is_some() {
+            if key.code == KeyCode::Char('s') && !self.stack_busy && !self.stack_all_ready() {
+                self.trigger_stack_action("start");
+            }
+            return;
+        }
+
         match key.code {
-            KeyCode::Char('f') => {
+            KeyCode::Tab
+            | KeyCode::BackTab
+            | KeyCode::Left
+            | KeyCode::Right
+            | KeyCode::Char('h')
+            | KeyCode::Char('l') => {
                 self.activity.pane = match self.activity.pane {
                     ActivityPane::Downloads => ActivityPane::Requests,
                     ActivityPane::Requests => ActivityPane::Downloads,
                 };
             }
-            KeyCode::Char('L') => {
+            KeyCode::Char('L') if self.activity.limits_available => {
+                let mut dl_kib = TextInput::default();
+                dl_kib.set((self.activity.limits.download_bytes_per_sec / 1024).to_string());
+                let mut ul_kib = TextInput::default();
+                ul_kib.set((self.activity.limits.upload_bytes_per_sec / 1024).to_string());
                 self.activity.limits_modal = Some(LimitsModalState {
                     focus: 0,
-                    dl_kib: (self.activity.limits.download_bytes_per_sec / 1024).to_string(),
-                    ul_kib: (self.activity.limits.upload_bytes_per_sec / 1024).to_string(),
+                    dl_kib,
+                    ul_kib,
                 });
             }
             KeyCode::Down | KeyCode::Char('j') => match self.activity.pane {
@@ -1679,7 +2297,7 @@ impl App {
                 if let Some(req) = self.activity.requests.requests.get(self.activity.req_cursor) {
                     if let Some(client) = self.client.clone() {
                         let id = req.request_id.clone();
-                        self.busy_label = Some(format!("Retrying search for {}…", req.title));
+                        self.set_busy(format!("Retrying search for {}…", req.title), true);
                         self.spawn(async move {
                             AppMsg::RequestRetried(client.retry_pending(&id).await)
                         });
@@ -1691,7 +2309,10 @@ impl App {
                     if let Some(dl) = self.activity.downloads.get(self.activity.dl_cursor) {
                         self.confirm_modal = Some(ConfirmAction {
                             title: "Cancel Download".into(),
-                            prompt: format!("Cancel and remove '{}' from download queue?", dl.title),
+                            prompt: format!(
+                                "Cancel and remove '{}' from the download queue?",
+                                dl.title
+                            ),
                             kind: ConfirmKind::CancelRequest {
                                 id: dl.request_id.clone(),
                             },
@@ -1704,7 +2325,7 @@ impl App {
                         self.confirm_modal = Some(ConfirmAction {
                             title: "Cancel Pending Request".into(),
                             prompt: format!(
-                                "Stop monitoring '{}' (existing files are preserved)?",
+                                "Stop monitoring '{}' (existing files are kept)?",
                                 req.title
                             ),
                             kind: ConfirmKind::CancelRequest {
@@ -1714,10 +2335,6 @@ impl App {
                     }
                 }
             },
-            KeyCode::Char('R') => {
-                self.fetch_activity();
-                self.show_toast("Refreshed downloads & requests", ToastLevel::Info);
-            }
             _ => {}
         }
     }
@@ -1728,29 +2345,15 @@ impl App {
         };
         match key.code {
             KeyCode::Esc => self.activity.limits_modal = None,
-            KeyCode::Tab | KeyCode::Down | KeyCode::Up => {
+            KeyCode::Tab | KeyCode::BackTab | KeyCode::Down | KeyCode::Up => {
                 modal.focus = 1 - modal.focus;
             }
-            KeyCode::Backspace => {
-                if modal.focus == 0 {
-                    modal.dl_kib.pop();
-                } else {
-                    modal.ul_kib.pop();
-                }
-            }
-            KeyCode::Char(c) if c.is_ascii_digit() => {
-                if modal.focus == 0 {
-                    modal.dl_kib.push(c);
-                } else {
-                    modal.ul_kib.push(c);
-                }
-            }
             KeyCode::Enter => {
-                let dl_kib = modal.dl_kib.trim().parse::<u64>().unwrap_or(0);
-                let ul_kib = modal.ul_kib.trim().parse::<u64>().unwrap_or(0);
+                let dl_kib = modal.dl_kib.value.trim().parse::<u64>().unwrap_or(0);
+                let ul_kib = modal.ul_kib.value.trim().parse::<u64>().unwrap_or(0);
                 self.activity.limits_modal = None;
                 if let Some(client) = self.client.clone() {
-                    self.busy_label = Some("Saving speed limits…".to_string());
+                    self.set_busy("Saving speed limits…", true);
                     let limits = TransferLimits {
                         download_bytes_per_sec: dl_kib.saturating_mul(1024),
                         upload_bytes_per_sec: ul_kib.saturating_mul(1024),
@@ -1760,47 +2363,95 @@ impl App {
                     });
                 }
             }
-            _ => {}
+            _ => {
+                let target = if modal.focus == 0 {
+                    &mut modal.dl_kib
+                } else {
+                    &mut modal.ul_kib
+                };
+                let _ = Self::handle_text_input_key(target, key, true);
+            }
         }
     }
 
-    fn handle_system_key(&mut self, key: KeyEvent) {
+    fn handle_daemon_key(&mut self, key: KeyEvent) {
         match key.code {
-            KeyCode::Char('i') => {
-                self.busy_label = Some("Installing user daemon service…".to_string());
-                self.spawn(async move {
-                    AppMsg::DaemonServiceChanged {
-                        installed: true,
-                        result: cli::cmd_daemon_install().await,
-                    }
-                });
-            }
-            KeyCode::Char('u') => {
+            KeyCode::Char('i') if !self.daemon_service_installed && self.busy_label.is_none() => {
                 let port = self.port;
                 let state_dir = self
                     .client
                     .as_ref()
                     .map(|c| c.state_dir().clone())
                     .unwrap_or_else(assemblrr_core::config::Config::default_state_dir);
-                self.busy_label = Some("Removing user daemon service…".to_string());
+                self.set_busy("Enabling auto-start…", true);
                 self.spawn(async move {
                     AppMsg::DaemonServiceChanged {
-                        installed: false,
-                        result: cli::cmd_daemon_uninstall(port, &state_dir).await,
+                        installed: true,
+                        result: cli::cmd_daemon_install(port, &state_dir).await,
                     }
                 });
             }
-            KeyCode::Char('w') => {
-                self.mode = Mode::SetupWizard;
-                self.fetch_schema(true, None);
+            KeyCode::Char('u') if self.daemon_service_installed && self.busy_label.is_none() => {
+                let port = self.port;
+                let config_path = self.config_path.clone();
+                let state_dir = self
+                    .client
+                    .as_ref()
+                    .map(|c| c.state_dir().clone())
+                    .unwrap_or_else(assemblrr_core::config::Config::default_state_dir);
+                self.set_busy("Removing auto-start…", true);
+                self.spawn(async move {
+                    AppMsg::DaemonServiceChanged {
+                        installed: false,
+                        result: cli::cmd_daemon_uninstall_keep_running(
+                            port,
+                            &config_path,
+                            &state_dir,
+                        )
+                        .await,
+                    }
+                });
             }
             KeyCode::Char('R') => {
                 self.daemon_service_installed = cli::daemon_service_installed();
                 self.fetch_health();
                 self.fetch_stack_status();
+                self.show_toast("Refreshed daemon info", ToastLevel::Info);
             }
             _ => {}
         }
+    }
+}
+
+async fn open_browser(url: &str) -> Result<(), String> {
+    use std::process::Stdio;
+    use tokio::process::Command;
+
+    let parsed = reqwest::Url::parse(url).map_err(|_| "Invalid service URL")?;
+    if !matches!(parsed.scheme(), "http" | "https") || !parsed.has_host() {
+        return Err("Only HTTP and HTTPS service URLs can be opened".into());
+    }
+    #[cfg(target_os = "windows")]
+    let mut command = {
+        let mut cmd = Command::new("rundll32.exe");
+        cmd.arg("url.dll,FileProtocolHandler");
+        cmd
+    };
+    #[cfg(target_os = "macos")]
+    let mut command = Command::new("open");
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let mut command = Command::new("xdg-open");
+    let status = command
+        .arg(parsed.as_str())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await;
+    if status.is_ok_and(|s| s.success()) {
+        Ok(())
+    } else {
+        Err(format!("Couldn't launch browser. Open {url} manually."))
     }
 }
 
@@ -1818,12 +2469,12 @@ mod tests {
             installed,
             docker_available: true,
             daemon_port: 47821,
-            install_dir: Some("/srv/assemblrr".into()),
-            media_dir: Some("/srv/media".into()),
+            install_dir: Some("/home/u/assemblrr".into()),
+            media_dir: Some("/home/u/assemblrr-media".into()),
         }
     }
 
-    fn sample_cli_schema(installed: bool) -> SetupSchemaResponse {
+    fn sample_schema(installed: bool) -> SetupSchemaResponse {
         let mut s = build_setup_schema(
             PreflightReport {
                 docker_available: true,
@@ -1831,14 +2482,229 @@ mod tests {
                 detected_gpu: "intel".into(),
                 disks: vec![],
                 timezone: "UTC".into(),
-                default_install_dir: "/srv/assemblrr".into(),
-                default_media_dir: "/srv/media".into(),
+                default_install_dir: "/home/u/assemblrr".into(),
+                default_media_dir: "/home/u/assemblrr-media".into(),
             },
             None,
-            true,
+            false,
         );
         s.installed = installed;
         s
+    }
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn dashboard() -> App {
+        let mut app = App::new(
+            47821,
+            PathBuf::new(),
+            sample_health(true),
+            false,
+            None,
+            None,
+        );
+        app.settings_form = Some(SchemaForm::from_schema(sample_schema(true), true, None));
+        app
+    }
+
+    #[test]
+    fn wizard_is_global_and_reopens_at_the_first_step_even_after_review() {
+        let mut app = dashboard();
+        for tab in Tab::ALL {
+            app.tab = tab;
+            app.handle_key(key(KeyCode::Char('w')));
+            let form = app.wizard_form.as_mut().unwrap();
+            assert_eq!(form.step_idx, 0);
+            assert!(!form.review_step);
+            form.select_step(form.schema.steps.len() - 1);
+            app.advance_wizard_step();
+            app.handle_key(key(KeyCode::Tab));
+            assert!(app.wizard_form.as_ref().unwrap().review_step);
+            app.handle_key(key(KeyCode::BackTab));
+            assert!(!app.wizard_form.as_ref().unwrap().review_step);
+            app.advance_wizard_step();
+            app.handle_key(key(KeyCode::Esc));
+            assert!(matches!(app.mode, Mode::Dashboard));
+            assert_eq!(app.tab, tab);
+            assert!(app.wizard_form.is_none());
+        }
+    }
+
+    #[test]
+    fn late_wizard_replies_do_not_change_a_new_session() {
+        let mut app = dashboard();
+        app.handle_key(key(KeyCode::Char('w')));
+        let generation = app.wizard_generation;
+        app.verifying = true;
+        app.handle_key(key(KeyCode::Esc));
+        app.handle_key(key(KeyCode::Char('w')));
+        app.verifying = true;
+        app.handle_msg(AppMsg::StepVerified {
+            generation,
+            result: Ok(VerifyStepResponse {
+                step: "account".into(),
+                ok: true,
+                message: String::new(),
+                field_errors: vec![],
+            }),
+        });
+        app.handle_msg(AppMsg::SchemaLoaded {
+            generation,
+            for_wizard: true,
+            replace_id: Some("old".into()),
+            result: Ok(sample_schema(true)),
+        });
+        assert!(app.verifying);
+        let form = app.wizard_form.unwrap();
+        assert_eq!(form.step_idx, 0);
+        assert!(form.replace_id.is_none());
+    }
+
+    #[test]
+    fn wizard_escape_closes_edit_then_protects_unsaved_changes() {
+        let mut app = dashboard();
+        app.tab = Tab::Settings;
+        app.handle_key(key(KeyCode::Enter));
+        app.handle_key(key(KeyCode::Char('w')));
+        assert!(matches!(app.mode, Mode::Dashboard));
+        app.handle_key(key(KeyCode::Esc));
+        app.handle_key(key(KeyCode::Char('w')));
+        let form = app.wizard_form.as_mut().unwrap();
+        form.answers
+            .values
+            .insert("username".into(), serde_json::json!("changed"));
+        form.editing_text = true;
+        app.handle_key(key(KeyCode::Esc));
+        assert!(app.confirm_modal.is_none());
+        app.handle_key(key(KeyCode::Esc));
+        assert!(app.confirm_modal.is_some());
+        app.handle_key(key(KeyCode::Esc));
+        assert!(app.wizard_form.as_ref().unwrap().is_dirty());
+        app.handle_key(key(KeyCode::Esc));
+        app.handle_key(key(KeyCode::Char('y')));
+        assert!(matches!(app.mode, Mode::Dashboard));
+    }
+
+    #[tokio::test]
+    async fn browser_only_accepts_web_urls() {
+        assert!(open_browser("file:///tmp/untrusted").await.is_err());
+        assert!(open_browser("not a url").await.is_err());
+    }
+
+    #[test]
+    fn settings_arrows_and_tab_switch_panes_without_toggling_fields() {
+        let mut app = App::new(
+            47821,
+            PathBuf::from("/tmp/config.toml"),
+            sample_health(true),
+            false,
+            None,
+            None,
+        );
+        app.tab = Tab::Settings;
+        app.settings_form = Some(SchemaForm::from_schema(sample_schema(true), true, None));
+        let vpn_idx = app
+            .settings_form
+            .as_ref()
+            .unwrap()
+            .schema
+            .steps
+            .iter()
+            .position(|s| s.id == "vpn")
+            .unwrap();
+        app.settings_form.as_mut().unwrap().select_step(vpn_idx);
+        let initial_vpn = app
+            .settings_form
+            .as_ref()
+            .unwrap()
+            .answers
+            .get_bool("vpn_enabled");
+
+        // Pressing Left moves focus to sidebar and MUST NOT toggle vpn_enabled
+        app.handle_key(key(KeyCode::Left));
+        assert!(app.settings_focus_sidebar);
+        assert_eq!(
+            app.settings_form
+                .as_ref()
+                .unwrap()
+                .answers
+                .get_bool("vpn_enabled"),
+            initial_vpn
+        );
+
+        // Pressing Right moves focus back to fields and still does NOT toggle
+        app.handle_key(key(KeyCode::Right));
+        assert!(!app.settings_focus_sidebar);
+        assert_eq!(
+            app.settings_form
+                .as_ref()
+                .unwrap()
+                .answers
+                .get_bool("vpn_enabled"),
+            initial_vpn
+        );
+
+        // Tab toggles sidebar <-> fields
+        app.handle_key(key(KeyCode::Tab));
+        assert!(app.settings_focus_sidebar);
+        app.handle_key(key(KeyCode::Char('l')));
+        assert!(!app.settings_focus_sidebar);
+
+        // Space toggles the switch
+        app.handle_key(key(KeyCode::Char(' ')));
+        assert_ne!(
+            app.settings_form
+                .as_ref()
+                .unwrap()
+                .answers
+                .get_bool("vpn_enabled"),
+            initial_vpn
+        );
+    }
+
+    #[test]
+    fn sources_blocks_search_when_offline_and_tracks_dirty_separately() {
+        let mut app = App::new(
+            47821,
+            PathBuf::from("/tmp/config.toml"),
+            sample_health(true),
+            false,
+            None,
+            None,
+        );
+        app.tab = Tab::Sources;
+        app.sources.prowlarr_ready = false;
+
+        // '/' must NOT enter search mode when Prowlarr is offline
+        app.handle_key(key(KeyCode::Char('/')));
+        assert!(!app.sources.searching);
+
+        // Switching sub-tabs with Tab / Right still works while offline
+        app.handle_key(key(KeyCode::Tab));
+        assert_eq!(app.sources.kind, SourcesKind::SubtitleProviders);
+        app.handle_key(key(KeyCode::Left));
+        assert_eq!(app.sources.kind, SourcesKind::Indexers);
+
+        // Once online, dirty state is tracked per sub-tab
+        app.sources.prowlarr_ready = true;
+        app.sources.indexers.push(IndexerEntry {
+            name: "YTS".into(),
+            privacy: "public".into(),
+            protocol: "torrent".into(),
+            enabled: false,
+            configured: false,
+            id: None,
+        });
+        app.handle_key(key(KeyCode::Char(' ')));
+        assert!(app.sources.dirty_indexers);
+        assert!(!app.sources.dirty_providers);
+
+        // Quitting with unsaved changes opens confirmation modal instead of quitting
+        app.handle_key(key(KeyCode::Char('q')));
+        assert!(!app.should_quit);
+        assert!(app.confirm_modal.is_some());
     }
 
     #[test]
@@ -1856,7 +2722,7 @@ mod tests {
                 None,
                 None,
             );
-            app.wizard_form = Some(SchemaForm::from_schema(sample_cli_schema(false), false, None));
+            app.wizard_form = Some(SchemaForm::from_schema(sample_schema(false), false, None));
             terminal.draw(|f| crate::tui::ui::draw(f, &app)).unwrap();
 
             // 2. Apply Progress mode
@@ -1865,14 +2731,20 @@ mod tests {
                 message: "Configuring Seerr…".into(),
                 progress_percent: 82,
                 services: BTreeMap::from([
-                    ("jellyfin".into(), ("ready".into(), Some("Account & GPU ready".into()))),
-                    ("seerr".into(), ("configuring".into(), Some("linking Radarr & Sonarr".into()))),
+                    (
+                        "jellyfin".into(),
+                        ("ready".into(), Some("Account & GPU ready".into())),
+                    ),
+                    (
+                        "seerr".into(),
+                        ("configuring".into(), Some("linking Radarr & Sonarr".into())),
+                    ),
                 ]),
                 ..Default::default()
             });
             terminal.draw(|f| crate::tui::ui::draw(f, &app)).unwrap();
 
-            // 3. Dashboard tabs (Stack, Logs, Settings, Sources, Activity, System)
+            // 3. Dashboard tabs (Stack, Settings, Sources, Activity, Daemon)
             app.mode = Mode::Dashboard;
             app.stack_status = Some(StackStatusResponse {
                 installed: true,
@@ -1901,11 +2773,16 @@ mod tests {
                 ],
                 health_issues: vec![],
             });
-            app.settings_form = Some(SchemaForm::from_schema(sample_cli_schema(true), true, None));
+            app.settings_form = Some(SchemaForm::from_schema(sample_schema(true), true, None));
 
             for tab in Tab::ALL {
                 app.tab = tab;
-                terminal.draw(|f| crate::tui::ui::draw(f, &app)).unwrap();
+                let screen = terminal.draw(|f| crate::tui::ui::draw(f, &app)).unwrap();
+                let text: String = screen.buffer.content.iter().map(|c| c.symbol()).collect();
+                assert!(text.contains("w:Setup") && text.contains("5:Daemon"));
+                if tab == Tab::Stack {
+                    assert!(text.contains(" Open ") && text.contains(" Logs ") && text.contains(" Quit"));
+                }
             }
 
             // Logs overlay + Recovery modal + Help overlay
@@ -1922,6 +2799,8 @@ mod tests {
                     "[ERR] Sample error".into(),
                 ],
                 scroll: 0,
+                follow_bottom: true,
+                last_max_scroll: Cell::new(0),
                 loading: false,
                 error: None,
             });

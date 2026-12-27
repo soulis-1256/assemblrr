@@ -239,6 +239,10 @@ impl CatalogEngine {
             });
         }
 
+        let first_discovery_err = [&trending_movies, &trending_tv, &popular_movies, &popular_tv]
+            .iter()
+            .find_map(|res| res.as_ref().err().map(ToString::to_string));
+
         let tm_items: Vec<CatalogItem> = trending_movies
             .unwrap_or_default()
             .into_iter()
@@ -289,6 +293,15 @@ impl CatalogEngine {
                 title: "Popular Shows".to_string(),
                 items: ptv_items,
             });
+        }
+
+        if rows.is_empty() {
+            if let Some(msg) = first_discovery_err {
+                return Err(crate::error::CoreError::Upstream {
+                    service: "discovery".to_string(),
+                    message: msg,
+                });
+            }
         }
 
         let hero = rows

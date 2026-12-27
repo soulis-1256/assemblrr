@@ -124,5 +124,6 @@ pub async fn delete_library_item(
         .delete_library_item(parsed_type, tmdb_id, jf_token.as_deref())
         .await?;
     let _ = engine.poll_and_broadcast(jf_token.as_deref()).await;
+    // The scan watcher will notify clients and reconcile Seerr after Jellyfin finishes.
     Ok(Json(res))
 }

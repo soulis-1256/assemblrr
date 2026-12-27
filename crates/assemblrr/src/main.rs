@@ -106,7 +106,7 @@ async fn main() {
             DaemonCommand::Start => cli::cmd_daemon_start(cli.port, &config_path, &state_dir).await,
             DaemonCommand::Stop => cli::cmd_daemon_stop(cli.port, &state_dir).await,
             DaemonCommand::Status => cli::cmd_daemon_status(cli.port, &state_dir).await,
-            DaemonCommand::Install => cli::cmd_daemon_install().await,
+            DaemonCommand::Install => cli::cmd_daemon_install(cli.port, &state_dir).await,
             DaemonCommand::Uninstall => cli::cmd_daemon_uninstall(cli.port, &state_dir).await,
         },
         Some(Commands::Status) => cli::cmd_status(cli.port, &state_dir).await,

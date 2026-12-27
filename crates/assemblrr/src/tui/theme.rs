@@ -64,6 +64,22 @@ pub fn state_badge(state: &str, ready: bool) -> (&'static str, Color) {
     }
 }
 
+pub fn human_state_label(state: &str, ready: bool) -> &'static str {
+    if ready || state == "healthy" || state == "ready" {
+        "Healthy"
+    } else {
+        match state {
+            "starting" => "Starting",
+            "configuring" => "Configuring",
+            "running" => "Running",
+            "unhealthy" => "Unhealthy",
+            "exited" | "stopped" | "created" => "Stopped",
+            "warning" => "Warning",
+            _ => "Offline",
+        }
+    }
+}
+
 pub fn key_hint(key: &'static str, label: &'static str) -> Vec<Span<'static>> {
     vec![
         Span::styled(

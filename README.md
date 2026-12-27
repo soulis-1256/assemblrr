@@ -1,6 +1,6 @@
 # assemblrr v2
 
-Single-binary Rust local infrastructure daemon, CLI, and interactive `ratatui` terminal console for personal media stacks (Docker Compose orchestration, service wiring including optional Seerr and SABnzbd, unified TMDB + Jellyfin + `*arr` catalog, and playback handoff).
+Single-binary Rust local infrastructure daemon, CLI, and interactive `ratatui` terminal console for personal media stacks (Docker Compose orchestration, service wiring including Seerr & optional SABnzbd, unified Seerr/TMDB + Jellyfin + `*arr` catalog, and playback handoff).
 
 Designed both as the companion user-level daemon for [`naelu`](https://github.com/soulis-1256/naelu) and as a standalone SSH-friendly terminal console for self-hosted servers.
 
@@ -25,8 +25,8 @@ cargo run -p assemblrr -- daemon   # Run daemon in the foreground
 
 | Command | Effect |
 | --- | --- |
-| `assemblrr` or `assemblrr tui` | Launch the interactive `ratatui` console (auto-starts the local daemon if needed; opens Setup Wizard if not yet installed, or the 5-tab Stack/Settings/Sources/Activity/System dashboard). |
-| `assemblrr setup` | Launch the schema-driven Setup Wizard in CLI/server mode (`seerr_enabled` defaults to `true`). |
+| `assemblrr` or `assemblrr tui` | Launch the interactive `ratatui` console (auto-starts the local daemon if needed; opens Setup Wizard if not yet installed, or the 5-tab Stack/Settings/Sources/Activity/Daemon dashboard). |
+| `assemblrr setup` | Launch the guided Setup Wizard in the terminal UI. |
 | `assemblrr daemon up` or `daemon start` | Start the daemon in the background and wait for an authenticated response. |
 | `assemblrr daemon status` | Check the daemon and token without querying Docker. |
 | `assemblrr daemon down` or `daemon stop` | Request a graceful daemon shutdown. Containers keep running. |
@@ -43,6 +43,38 @@ For a separate local instance, choose a distinct `--port`, `--state-dir`, and
 `--config`. Use the same port and state directory for subsequent commands.
 The corresponding environment variables are `ASSEMBLRR_PORT`,
 `ASSEMBLRR_STATE_DIR`, and `ASSEMBLRR_CONFIG`.
+
+### Console shortcuts
+
+From any dashboard tab, press `w` to open Setup at step one. Press `?` for help.
+In Stack, select a service with ↑/↓, press `o` for its web UI or Enter for logs.
+Over SSH, use the forwarding command in Daemon and open the URL locally.
+
+In Setup, Tab or → goes forward and Shift+Tab or ← goes back, including from Review.
+Enter edits a field or applies the configuration on Review. Esc closes an editor or
+picker first, then exits Setup to the previous tab. On first installation Esc quits
+the console. The console asks before discarding wizard edits.
+
+### Library updates
+
+The daemon watches `media/movies` and `media/tv` for changes, including individual
+episodes and replacement files. It checks for missed changes at startup and every
+five minutes, or every 30 seconds if filesystem notifications are unavailable.
+Once a root contains video, the daemon adds an empty `.assemblrr-library`
+file there. Jellyfin can then recognize the last deletion without mistaking
+the empty directory for a disconnected drive. The daemon never creates this
+marker in an empty mount point.
+
+Every four seconds it checks Jellyfin’s scan status. If the library changed
+after the last successful scan began, the daemon requests another scan.
+Once Jellyfin catches up, the daemon sends `library.changed` to Naelu and asks
+Seerr to refresh its library and availability. Removing a request in Seerr
+leaves existing files alone. Use **Delete Files** to remove media.
+
+Naelu and Seerr keep separate request histories. Cancelling an incoming movie
+upgrade preserves the playable copy. Deleting a title removes its managed files
+and cancels matching transfers. If the manager removes a title but Jellyfin
+cannot confirm the change, the API reports a partial failure.
 
 ## Recovering unfinished changes
 
