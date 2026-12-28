@@ -653,6 +653,7 @@ impl RequestEngine {
                             client
                                 .delete_queue_items_bulk(&season_queue_ids, true, false)
                                 .await?;
+                            self.forget_transfers("sonarr", &season_queue_ids).await;
                         }
                         if !season_eps.is_empty() {
                             client.set_episodes_monitored(&season_eps, false).await?;

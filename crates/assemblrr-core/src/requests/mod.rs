@@ -748,6 +748,7 @@ impl RequestEngine {
     /// - `sonarr:<queue_id>` -> `DELETE /api/v3/queue/{id}?removeFromClient=true`
     /// - `movie:<tmdb_id>` -> drains matching Radarr queue items & removes movie if no file exists yet
     /// - `tv:<tmdb_id>` -> drains matching Sonarr queue items & removes series if no episode files exist yet
+    /// - `tv-season:<tmdb_id>:<season_number>` -> cancels search, queue items & monitoring for one season only
     pub async fn cancel_request(&self, request_id: &str) -> CoreResult<CancelRequestResponse> {
         if request_id.starts_with("pending-") {
             self.cancel_pending(request_id).await?;
@@ -757,9 +758,12 @@ impl RequestEngine {
                 message: "Request cancelled".into(),
             });
         }
+        if let Some(rest) = request_id.strip_prefix("tv-season:") {
+            return self.cancel_tv_season(request_id, rest).await;
+        }
         let (kind, raw_id) = request_id.split_once(':').ok_or_else(|| {
             CoreError::Validation(format!(
-                "Invalid request id '{request_id}' (expected radarr:<id>, sonarr:<id>, movie:<tmdb_id>, or tv:<tmdb_id>)"
+                "Invalid request id '{request_id}' (expected radarr:<id>, sonarr:<id>, movie:<tmdb_id>, tv:<tmdb_id>, or tv-season:<tmdb_id>:<season>)"
             ))
         })?;
         let numeric_id: u64 = raw_id
@@ -1064,6 +1068,301 @@ impl RequestEngine {
             _ => Err(CoreError::Validation(format!(
                 "Unsupported request prefix '{kind}'"
             ))),
+        }
+    }
+
+    async fn cancel_tv_season(
+        &self,
+        request_id: &str,
+        rest: &str,
+    ) -> CoreResult<CancelRequestResponse> {
+        let (tmdb_str, season_str) = rest.split_once(':').ok_or_else(|| {
+            CoreError::Validation(format!(
+                "Invalid season request id '{request_id}' (expected tv-season:<tmdb_id>:<season>)"
+            ))
+        })?;
+        let tmdb_id: u64 = tmdb_str.parse().map_err(|_| {
+            CoreError::Validation(format!("Non-numeric TMDB id '{tmdb_str}'"))
+        })?;
+        let season_number: u32 = season_str.parse().map_err(|_| {
+            CoreError::Validation(format!("Non-numeric season number '{season_str}'"))
+        })?;
+        let sonarr = self.sonarr.as_ref().ok_or_else(|| {
+            CoreError::NotConfigured("Sonarr is not configured".to_string())
+        })?;
+        let tvdb = self.tmdb.tv_external_tvdb_id(tmdb_id).await.ok().flatten();
+        let matched_series = sonarr.list_series().await?.into_iter().find(|s| {
+            s.tmdb_id == Some(tmdb_id) || tvdb.is_some_and(|tid| s.tvdb_id == tid)
+        });
+        let Some(series) = matched_series else {
+            return Ok(CancelRequestResponse {
+                request_id: request_id.to_string(),
+                cancelled: true,
+                message: format!("Cancelled Season {season_number} request"),
+            });
+        };
+
+        let resolved_tvdb = tvdb.or(Some(series.tvdb_id));
+        let all_episodes = sonarr.list_episodes(series.id).await.unwrap_or_default();
+        let season_all_ep_ids: HashSet<u64> = all_episodes
+            .iter()
+            .filter(|e| e.season_number == season_number)
+            .map(|e| e.id)
+            .collect();
+
+        // 1. Cancel queued/running Sonarr searches scoped to this season.
+        let mut started_search_cmd_ids: Vec<u64> = Vec::new();
+        for cmd in sonarr.active_commands().await.unwrap_or_default() {
+            if !cmd.name.ends_with("Search") {
+                continue;
+            }
+            let targets_season = (cmd.target_ids.contains(&series.id)
+                && cmd.season_number == Some(season_number))
+                || cmd
+                    .episode_ids
+                    .iter()
+                    .any(|eid| season_all_ep_ids.contains(eid));
+            if targets_season {
+                if cmd.status.eq_ignore_ascii_case("started") && cmd.id > 0 {
+                    started_search_cmd_ids.push(cmd.id);
+                }
+                let _ = sonarr.cancel_command(cmd.id).await;
+            }
+        }
+
+        // 2. Delete queue entries for episodes in this season without touching other seasons.
+        let queue = sonarr.get_queue().await.unwrap_or_default();
+        let mut season_queue_ids: Vec<u64> = Vec::new();
+        let mut known_hashes: HashSet<String> = HashSet::new();
+        let mut other_queue_hashes: HashSet<String> = HashSet::new();
+        for q in &queue {
+            let same_series = (resolved_tvdb.is_some() && q.tvdb_id == resolved_tvdb)
+                || q.series_id == Some(series.id)
+                || q.tmdb_id == Some(tmdb_id);
+            if !same_series {
+                continue;
+            }
+            let in_season = q
+                .episode_id
+                .is_some_and(|eid| season_all_ep_ids.contains(&eid));
+            let dl_hash = q
+                .download_id
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty());
+            if in_season {
+                season_queue_ids.push(q.id);
+                if let Some(h) = dl_hash {
+                    known_hashes.insert(h);
+                }
+            } else if let Some(h) = dl_hash {
+                other_queue_hashes.insert(h);
+            }
+        }
+        for h in sonarr
+            .recent_grab_download_ids(series.id, Some(season_number), now_unix_secs() - 1800)
+            .await
+            .unwrap_or_default()
+        {
+            known_hashes.insert(h);
+        }
+        known_hashes.retain(|h| !other_queue_hashes.contains(h));
+
+        if !season_queue_ids.is_empty() {
+            sonarr
+                .delete_queue_items_bulk(&season_queue_ids, true, false)
+                .await?;
+            self.forget_transfers("sonarr", &season_queue_ids).await;
+        }
+
+        // 3. Unmonitor missing episodes and the season itself, then keep/unmonitor/delete series.
+        let season_pending_ep_ids: Vec<u64> = all_episodes
+            .iter()
+            .filter(|e| e.season_number == season_number && e.monitored && !e.has_file)
+            .map(|e| e.id)
+            .collect();
+        if !season_pending_ep_ids.is_empty() {
+            sonarr
+                .set_episodes_monitored(&season_pending_ep_ids, false)
+                .await?;
+        }
+        if series
+            .seasons
+            .iter()
+            .any(|ss| ss.season_number == season_number && ss.monitored)
+        {
+            sonarr.unmonitor_seasons(series.id, &[season_number]).await?;
+        }
+
+        let other_monitored_season = series.seasons.iter().any(|ss| {
+            ss.season_number > 0
+                && ss.season_number != season_number
+                && ss.monitored
+                && (ss.episode_file_count == 0 || ss.episode_file_count < ss.episode_count)
+        });
+        let other_monitored_episode = all_episodes
+            .iter()
+            .any(|e| e.season_number != season_number && e.monitored && !e.has_file);
+        let other_queued = queue.iter().any(|q| {
+            let same_series = (resolved_tvdb.is_some() && q.tvdb_id == resolved_tvdb)
+                || q.series_id == Some(series.id)
+                || q.tmdb_id == Some(tmdb_id);
+            same_series && !season_queue_ids.contains(&q.id)
+        });
+        let has_files = series.seasons.iter().any(|ss| ss.episode_file_count > 0)
+            || all_episodes.iter().any(|e| e.has_file);
+
+        if other_monitored_season || other_monitored_episode || other_queued {
+            sonarr.set_series_monitored(series.id, true).await?;
+        } else if !has_files {
+            sonarr.delete_series(series.id, false).await?;
+        } else {
+            sonarr.set_series_monitored(series.id, false).await?;
+        }
+
+        // 4. Purge any incomplete qBittorrent torrents grabbed strictly for this season.
+        if let Some(qbit) = &self.qbit {
+            if !known_hashes.is_empty() {
+                if let Ok(torrents) = qbit.list_torrents().await {
+                    let stale_hashes: Vec<String> = torrents
+                        .into_iter()
+                        .filter(|t| {
+                            t.progress < 1.0
+                                && known_hashes.contains(&t.hash.to_ascii_lowercase())
+                        })
+                        .map(|t| t.hash)
+                        .collect();
+                    if !stale_hashes.is_empty() {
+                        let _ = qbit.delete_torrents(&stale_hashes, true).await;
+                    }
+                }
+            }
+        }
+
+        // 5. Reap any late grab pushed by an already-started search for this season only.
+        if !started_search_cmd_ids.is_empty() {
+            let sonarr_bg = Arc::clone(sonarr);
+            let qbit_bg = self.qbit.clone();
+            let cancel_started = now_unix_secs();
+            let series_id = series.id;
+            tokio::spawn(async move {
+                Self::reap_late_tv_season_search_grabs(
+                    sonarr_bg,
+                    qbit_bg,
+                    started_search_cmd_ids,
+                    series_id,
+                    season_number,
+                    season_all_ep_ids,
+                    cancel_started,
+                    Duration::from_millis(500),
+                    120,
+                )
+                .await;
+            });
+        }
+
+        Ok(CancelRequestResponse {
+            request_id: request_id.to_string(),
+            cancelled: true,
+            message: format!("Cancelled Season {season_number} request"),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn reap_late_tv_season_search_grabs(
+        sonarr: Arc<dyn SonarrClient>,
+        qbit: Option<Arc<dyn QbitClient>>,
+        started_cmd_ids: Vec<u64>,
+        series_id: u64,
+        season_number: u32,
+        season_ep_ids: HashSet<u64>,
+        cancel_started: i64,
+        poll_interval: Duration,
+        max_polls: usize,
+    ) {
+        for _ in 0..max_polls {
+            tokio::time::sleep(poll_interval).await;
+            let mut any_running = false;
+            for &cid in &started_cmd_ids {
+                if let Ok(Some(st)) = sonarr.command_status(cid).await {
+                    if matches!(st.to_ascii_lowercase().as_str(), "queued" | "started") {
+                        any_running = true;
+                    }
+                }
+            }
+            if !any_running {
+                break;
+            }
+        }
+
+        for settle in [poll_interval, poll_interval.saturating_mul(2)] {
+            tokio::time::sleep(settle).await;
+
+            // Abort cleanup if the user already re-requested this season.
+            if let Ok(series_list) = sonarr.list_series().await {
+                if let Some(cur) = series_list.into_iter().find(|s| s.id == series_id) {
+                    if cur
+                        .seasons
+                        .iter()
+                        .any(|ss| ss.season_number == season_number && ss.monitored)
+                    {
+                        return;
+                    }
+                }
+            }
+
+            let mut stale_hashes: HashSet<String> = sonarr
+                .recent_grab_download_ids(series_id, Some(season_number), cancel_started - 5)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .collect();
+
+            let late_queue = sonarr.get_queue().await.unwrap_or_default();
+            let mut late_queue_ids: Vec<u64> = Vec::new();
+            let mut other_hashes: HashSet<String> = HashSet::new();
+            for q in &late_queue {
+                let dl_hash = q
+                    .download_id
+                    .as_deref()
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty());
+                if q.series_id == Some(series_id)
+                    && q.episode_id
+                        .is_some_and(|eid| season_ep_ids.contains(&eid))
+                {
+                    late_queue_ids.push(q.id);
+                    if let Some(h) = dl_hash {
+                        stale_hashes.insert(h);
+                    }
+                } else if let Some(h) = dl_hash {
+                    other_hashes.insert(h);
+                }
+            }
+            stale_hashes.retain(|h| !other_hashes.contains(h));
+
+            if !late_queue_ids.is_empty() {
+                let _ = sonarr
+                    .delete_queue_items_bulk(&late_queue_ids, true, false)
+                    .await;
+            }
+            if !stale_hashes.is_empty() {
+                if let Some(qbit_client) = &qbit {
+                    if let Ok(torrents) = qbit_client.list_torrents().await {
+                        let to_delete: Vec<String> = torrents
+                            .into_iter()
+                            .filter(|t| {
+                                t.progress < 1.0
+                                    && stale_hashes.contains(&t.hash.to_ascii_lowercase())
+                            })
+                            .map(|t| t.hash)
+                            .collect();
+                        if !to_delete.is_empty() {
+                            let _ = qbit_client.delete_torrents(&to_delete, true).await;
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -3083,7 +3382,8 @@ mod tests {
             }
             Ok(())
         }
-        async fn delete_series(&self, _: u64, _: bool) -> CoreResult<()> {
+        async fn delete_series(&self, series_id: u64, _: bool) -> CoreResult<()> {
+            self.series.lock().await.retain(|s| s.id != series_id);
             Ok(())
         }
         async fn check_health(&self) -> CoreResult<()> {
@@ -3803,6 +4103,243 @@ mod tests {
             *qbit.deleted_hashes.lock().await,
             vec!["d268b4703c3f586f7a5d04242c150aefa36f08e3".to_string()]
         );
+    }
+
+    #[tokio::test]
+    async fn cancel_tv_season_unmonitors_only_that_season_and_cancels_its_queue_items() {
+        let sonarr = Arc::new(MockSonarrTv::new(
+            vec![SonarrSeries {
+                id: 7,
+                tmdb_id: Some(1396),
+                tvdb_id: 81189,
+                title: "Breaking Bad".into(),
+                year: Some(2008),
+                poster_url: None,
+                monitored: true,
+                seasons: vec![
+                    SonarrSeason {
+                        season_number: 1,
+                        monitored: true,
+                        episode_file_count: 0,
+                        episode_count: 2,
+                    },
+                    SonarrSeason {
+                        season_number: 2,
+                        monitored: true,
+                        episode_file_count: 0,
+                        episode_count: 2,
+                    },
+                ],
+            }],
+            vec![
+                SonarrEpisode {
+                    id: 101,
+                    series_id: 7,
+                    season_number: 1,
+                    episode_number: 1,
+                    title: Some("Pilot".into()),
+                    monitored: true,
+                    has_file: false,
+                    air_date_utc: Some("2008-01-20T00:00:00Z".into()),
+                },
+                SonarrEpisode {
+                    id: 102,
+                    series_id: 7,
+                    season_number: 1,
+                    episode_number: 2,
+                    title: Some("Cat's in the Bag...".into()),
+                    monitored: true,
+                    has_file: false,
+                    air_date_utc: Some("2008-01-27T00:00:00Z".into()),
+                },
+                SonarrEpisode {
+                    id: 201,
+                    series_id: 7,
+                    season_number: 2,
+                    episode_number: 1,
+                    title: Some("Seven Thirty-Seven".into()),
+                    monitored: true,
+                    has_file: false,
+                    air_date_utc: Some("2009-03-08T00:00:00Z".into()),
+                },
+                SonarrEpisode {
+                    id: 202,
+                    series_id: 7,
+                    season_number: 2,
+                    episode_number: 2,
+                    title: Some("Grilled".into()),
+                    monitored: true,
+                    has_file: false,
+                    air_date_utc: Some("2009-03-15T00:00:00Z".into()),
+                },
+            ],
+        ));
+        sonarr.queue.lock().await.extend([
+            ArrQueueRecord {
+                id: 501,
+                download_id: Some("aaaa1111".into()),
+                movie_id: None,
+                series_id: Some(7),
+                episode_id: Some(101),
+                tmdb_id: Some(1396),
+                tvdb_id: Some(81189),
+                title: "Breaking.Bad.S01.1080p".into(),
+                media_title: Some("Breaking Bad".into()),
+                year: Some(2008),
+                poster_url: None,
+                status: "downloading".into(),
+                tracked_download_state: Some("downloading".into()),
+                tracked_download_status: None,
+                status_messages: vec![],
+                size: 10_000.0,
+                sizeleft: 5_000.0,
+                timeleft: None,
+            },
+            ArrQueueRecord {
+                id: 502,
+                download_id: Some("bbbb2222".into()),
+                movie_id: None,
+                series_id: Some(7),
+                episode_id: Some(201),
+                tmdb_id: Some(1396),
+                tvdb_id: Some(81189),
+                title: "Breaking.Bad.S02.1080p".into(),
+                media_title: Some("Breaking Bad".into()),
+                year: Some(2008),
+                poster_url: None,
+                status: "downloading".into(),
+                tracked_download_state: Some("downloading".into()),
+                tracked_download_status: None,
+                status_messages: vec![],
+                size: 10_000.0,
+                sizeleft: 7_000.0,
+                timeleft: None,
+            },
+        ]);
+        sonarr.commands.lock().await.extend([
+            ArrCommand {
+                id: 901,
+                target_ids: vec![7],
+                episode_ids: vec![],
+                season_number: Some(1),
+                name: "SeasonSearch".into(),
+                status: "queued".into(),
+            },
+            ArrCommand {
+                id: 902,
+                target_ids: vec![7],
+                episode_ids: vec![],
+                season_number: Some(2),
+                name: "SeasonSearch".into(),
+                status: "queued".into(),
+            },
+        ]);
+        let qbit = Arc::new(MockQbit::new(vec![
+            QbitTorrentInfo {
+                hash: "aaaa1111".into(),
+                name: "Breaking.Bad.S01.1080p".into(),
+                state: "downloading".into(),
+                progress: 0.4,
+                size: 10_000,
+                amount_left: 6_000,
+                dlspeed: 1_000,
+                eta: Some(6),
+                downloaded: 4_000,
+                num_seeds: 5,
+                added_on: now_unix_secs() - 10,
+            },
+            QbitTorrentInfo {
+                hash: "bbbb2222".into(),
+                name: "Breaking.Bad.S02.1080p".into(),
+                state: "downloading".into(),
+                progress: 0.3,
+                size: 10_000,
+                amount_left: 7_000,
+                dlspeed: 1_000,
+                eta: Some(7),
+                downloaded: 3_000,
+                num_seeds: 5,
+                added_on: now_unix_secs() - 10,
+            },
+        ]));
+
+        let engine = RequestEngine::new(
+            Arc::new(MockTmdb),
+            Arc::new(MockJellyfin {
+                refresh_called: AtomicBool::new(false),
+            }),
+            None,
+            Some(sonarr.clone()),
+            Some(qbit.clone()),
+            EventBus::default(),
+        );
+
+        let res = engine.cancel_request("tv-season:1396:1").await.unwrap();
+        assert!(res.cancelled);
+        assert_eq!(res.request_id, "tv-season:1396:1");
+
+        // Only Season 1's command, queue item, torrent, and monitoring were cancelled.
+        assert_eq!(*sonarr.cancelled_command_ids.lock().await, vec![901]);
+        assert_eq!(
+            sonarr.queue.lock().await.iter().map(|q| q.id).collect::<Vec<_>>(),
+            vec![502]
+        );
+        assert_eq!(*qbit.deleted_hashes.lock().await, vec!["aaaa1111".to_string()]);
+
+        let series_list = sonarr.series.lock().await;
+        assert_eq!(series_list.len(), 1);
+        assert!(series_list[0].monitored);
+        assert!(!series_list[0].seasons[0].monitored);
+        assert!(series_list[0].seasons[1].monitored);
+        drop(series_list);
+
+        let eps = sonarr.episodes.lock().await;
+        assert!(eps.iter().filter(|e| e.season_number == 1).all(|e| !e.monitored));
+        assert!(eps.iter().filter(|e| e.season_number == 2).all(|e| e.monitored));
+    }
+
+    #[tokio::test]
+    async fn cancel_tv_season_deletes_empty_series_when_no_other_seasons_active() {
+        let sonarr = Arc::new(MockSonarrTv::new(
+            vec![SonarrSeries {
+                id: 7,
+                tmdb_id: Some(1396),
+                tvdb_id: 81189,
+                title: "Breaking Bad".into(),
+                year: Some(2008),
+                poster_url: None,
+                monitored: true,
+                seasons: vec![SonarrSeason {
+                    season_number: 1,
+                    monitored: true,
+                    episode_file_count: 0,
+                    episode_count: 2,
+                }],
+            }],
+            vec![SonarrEpisode {
+                id: 101,
+                series_id: 7,
+                season_number: 1,
+                episode_number: 1,
+                title: Some("Pilot".into()),
+                monitored: true,
+                has_file: false,
+                air_date_utc: Some("2008-01-20T00:00:00Z".into()),
+            }],
+        ));
+        let engine = RequestEngine::new(
+            Arc::new(MockTmdb),
+            Arc::new(MockJellyfin {
+                refresh_called: AtomicBool::new(false),
+            }),
+            None,
+            Some(sonarr.clone()),
+            None,
+            EventBus::default(),
+        );
+
+        engine.cancel_request("tv-season:1396:1").await.unwrap();
+        assert!(sonarr.series.lock().await.is_empty());
     }
 
     #[tokio::test]
