@@ -1164,12 +1164,22 @@ struct RawItem {
     provider_ids: Option<HashMap<String, String>>,
     run_time_ticks: Option<u64>,
     user_data: Option<RawUserData>,
+    backdrop_image_tags: Option<Vec<String>>,
+    parent_backdrop_image_tags: Option<Vec<String>>,
 }
 
 impl From<RawItem> for JellyfinLibraryItem {
     fn from(raw: RawItem) -> Self {
         let tmdb_id = parse_provider_u64(&raw.provider_ids, "Tmdb");
         let tvdb_id = parse_provider_u64(&raw.provider_ids, "Tvdb");
+        let has_backdrop = raw
+            .backdrop_image_tags
+            .as_deref()
+            .is_some_and(|tags| !tags.is_empty())
+            || raw
+                .parent_backdrop_image_tags
+                .as_deref()
+                .is_some_and(|tags| !tags.is_empty());
         Self {
             id: raw.id,
             genres: raw.genres.unwrap_or_default(),
@@ -1189,6 +1199,7 @@ impl From<RawItem> for JellyfinLibraryItem {
                 .and_then(|u| u.playback_position_ticks)
                 .unwrap_or(0),
             runtime_ticks: raw.run_time_ticks.unwrap_or(0),
+            has_backdrop,
         }
     }
 }

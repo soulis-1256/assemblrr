@@ -246,6 +246,7 @@ mod tests {
                     tvdb_id: None,
                     position_ticks: 0,
                     runtime_ticks: 0,
+                    has_backdrop: true,
                 },
                 JellyfinLibraryItem {
                     genres: vec![],
@@ -262,6 +263,7 @@ mod tests {
                     tvdb_id: None,
                     position_ticks: 0,
                     runtime_ticks: 0,
+                    has_backdrop: true,
                 },
             ])
         }

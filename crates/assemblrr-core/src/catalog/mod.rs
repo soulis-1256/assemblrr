@@ -27,6 +27,9 @@ pub struct CatalogEngine {
     radarr: Option<Arc<dyn RadarrClient>>,
     sonarr: Option<Arc<dyn SonarrClient>>,
     qbit: Option<Arc<dyn QbitClient>>,
+    /// Session cache of Seerr/TMDB fallback backdrop URLs for Jellyfin library
+    /// items that do not have a local backdrop image stored.
+    backdrop_cache: tokio::sync::RwLock<HashMap<(MediaType, u64), Option<String>>>,
 }
 
 struct LibrarySnapshot {
@@ -56,6 +59,111 @@ impl CatalogEngine {
             radarr,
             sonarr,
             qbit,
+            backdrop_cache: tokio::sync::RwLock::new(HashMap::new()),
+        }
+    }
+
+    /// Resolves TMDB/Seerr fallback backdrops for Jellyfin items that lack a
+    /// local backdrop image, reusing discovery rows first and caching any
+    /// detail lookups for the lifetime of the daemon process.
+    async fn populate_missing_backdrops(&self, rows: &mut [CatalogRow]) {
+        const DISCOVERY_IDS: &[&str] = &[
+            "trending_movies",
+            "trending_tv",
+            "popular_movies",
+            "popular_tv",
+        ];
+        const JELLYFIN_IDS: &[&str] = &["continue_watching", "next_up", "in_library"];
+        const MAX_FETCH_PER_HOME: usize = 16;
+
+        let mut known: HashMap<(MediaType, u64), String> = HashMap::new();
+        for row in rows.iter().filter(|r| DISCOVERY_IDS.contains(&r.id.as_str())) {
+            for item in &row.items {
+                if item.tmdb_id > 0 {
+                    if let Some(url) = item.backdrop_url.as_ref().filter(|u| !u.is_empty()) {
+                        known
+                            .entry((item.media_type, item.tmdb_id))
+                            .or_insert_with(|| url.clone());
+                    }
+                }
+            }
+        }
+
+        if !known.is_empty() {
+            let mut cache = self.backdrop_cache.write().await;
+            for (key, url) in &known {
+                cache.insert(*key, Some(url.clone()));
+            }
+        }
+
+        let mut missing: Vec<(MediaType, u64)> = Vec::new();
+        let mut seen: HashSet<(MediaType, u64)> = HashSet::new();
+        {
+            let cache = self.backdrop_cache.read().await;
+            for row in rows.iter().filter(|r| JELLYFIN_IDS.contains(&r.id.as_str())) {
+                for item in &row.items {
+                    if item.backdrop_url.is_some() || item.tmdb_id == 0 {
+                        continue;
+                    }
+                    let key = (item.media_type, item.tmdb_id);
+                    if known.contains_key(&key) || cache.contains_key(&key) {
+                        continue;
+                    }
+                    if seen.insert(key) && missing.len() < MAX_FETCH_PER_HOME {
+                        missing.push(key);
+                    }
+                }
+            }
+        }
+
+        if !missing.is_empty() {
+            let mut join_set = tokio::task::JoinSet::new();
+            for (media_type, tmdb_id) in missing {
+                let tmdb = Arc::clone(&self.tmdb);
+                join_set.spawn(async move {
+                    let result = match media_type {
+                        MediaType::Movie => tmdb
+                            .movie_detail(tmdb_id)
+                            .await
+                            .map(|d| tmdb_backdrop_url(d.backdrop_path.as_deref())),
+                        MediaType::Tv => tmdb
+                            .tv_detail(tmdb_id)
+                            .await
+                            .map(|d| tmdb_backdrop_url(d.backdrop_path.as_deref())),
+                    };
+                    ((media_type, tmdb_id), result)
+                });
+            }
+
+            let mut fetched: Vec<((MediaType, u64), Option<String>)> = Vec::new();
+            while let Some(joined) = join_set.join_next().await {
+                if let Ok((key, Ok(backdrop))) = joined {
+                    fetched.push((key, backdrop));
+                }
+            }
+            if !fetched.is_empty() {
+                let mut cache = self.backdrop_cache.write().await;
+                for (key, backdrop) in fetched {
+                    cache.insert(key, backdrop);
+                }
+            }
+        }
+
+        let cache = self.backdrop_cache.read().await;
+        for row in rows
+            .iter_mut()
+            .filter(|r| JELLYFIN_IDS.contains(&r.id.as_str()))
+        {
+            for item in &mut row.items {
+                if item.backdrop_url.is_none() && item.tmdb_id > 0 {
+                    let key = (item.media_type, item.tmdb_id);
+                    if let Some(url) = known.get(&key) {
+                        item.backdrop_url = Some(url.clone());
+                    } else if let Some(Some(url)) = cache.get(&key) {
+                        item.backdrop_url = Some(url.clone());
+                    }
+                }
+            }
         }
     }
 
@@ -314,6 +422,8 @@ impl CatalogEngine {
                 });
             }
         }
+
+        self.populate_missing_backdrops(&mut rows).await;
 
         let hero = rows
             .iter()
@@ -1234,6 +1344,12 @@ fn jellyfin_item_to_catalog_item(
         item.tmdb_id.unwrap_or(0)
     };
     let img_id = item.series_id.as_deref().unwrap_or(&item.id);
+    let has_backdrop = item.has_backdrop
+        || item
+            .series_id
+            .as_deref()
+            .and_then(|sid| snap.and_then(|s| s.jf_series_by_id.get(sid)))
+            .is_some_and(|series| series.has_backdrop);
     CatalogItem {
         media_type,
         tmdb_id,
@@ -1244,7 +1360,8 @@ fn jellyfin_item_to_catalog_item(
         year: item.year,
         rating: None,
         poster_url: Some(format!("{jellyfin_base}/Items/{img_id}/Images/Primary?maxWidth=480")),
-        backdrop_url: Some(format!("{jellyfin_base}/Items/{img_id}/Images/Backdrop?maxWidth=1280")),
+        backdrop_url: has_backdrop
+            .then(|| format!("{jellyfin_base}/Items/{img_id}/Images/Backdrop?maxWidth=1280")),
         availability: AvailabilityState::Available,
         jellyfin_id: Some(item.id.clone()),
         resume_position_ticks: Some(item.position_ticks),
@@ -1412,6 +1529,7 @@ mod tests {
                 tvdb_id: None,
                 position_ticks: 120_000_000,
                 runtime_ticks: 7_200_000_000,
+                has_backdrop: true,
             }])
         }
         async fn list_series(&self, _: &str) -> CoreResult<Vec<JellyfinLibraryItem>> {
@@ -1430,6 +1548,7 @@ mod tests {
                 tvdb_id: Some(9001),
                 position_ticks: 0,
                 runtime_ticks: 0,
+                has_backdrop: true,
             }])
         }
         async fn list_series_episodes(
@@ -1454,6 +1573,7 @@ mod tests {
                     tvdb_id: None,
                     position_ticks: 0,
                     runtime_ticks: 30_000_000_000,
+                    has_backdrop: true,
                 },
                 JellyfinLibraryItem {
                     genres: vec![],
@@ -1470,6 +1590,7 @@ mod tests {
                     tvdb_id: None,
                     position_ticks: 5_000_000_000,
                     runtime_ticks: 30_000_000_000,
+                    has_backdrop: true,
                 },
             ])
         }
@@ -2041,6 +2162,7 @@ mod tests {
                     tvdb_id: None,
                     position_ticks: 1_000_000_000,
                     runtime_ticks: 36_000_000_000,
+                    has_backdrop: true,
                 }])
             }
             async fn next_up_items(&self, _: &str, _: &str) -> CoreResult<Vec<JellyfinLibraryItem>> {
@@ -2065,6 +2187,7 @@ mod tests {
                     tvdb_id: Some(433637),
                     position_ticks: 0,
                     runtime_ticks: 0,
+                    has_backdrop: true,
                 }])
             }
             async fn list_series_episodes(
@@ -2112,5 +2235,159 @@ mod tests {
         assert_eq!(cw.items[0].jellyfin_id.as_deref(), Some("ep-s1e2"));
         let next_up = home.rows.iter().find(|r| r.id == "next_up").unwrap();
         assert_eq!(next_up.items[0].tmdb_id, 224377);
+    }
+
+    #[tokio::test]
+    async fn home_falls_back_to_seerr_backdrop_when_jellyfin_lacks_one_and_caches_it() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingTmdb {
+            movie_detail_calls: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl TmdbClient for CountingTmdb {
+            async fn trending_movies(&self) -> CoreResult<Vec<TmdbSummary>> {
+                Ok(vec![])
+            }
+            async fn trending_tv(&self) -> CoreResult<Vec<TmdbSummary>> {
+                Ok(vec![])
+            }
+            async fn popular_movies(&self) -> CoreResult<Vec<TmdbSummary>> {
+                Ok(vec![])
+            }
+            async fn popular_tv(&self) -> CoreResult<Vec<TmdbSummary>> {
+                Ok(vec![])
+            }
+            async fn search_multi(&self, _: &str) -> CoreResult<Vec<TmdbSummary>> {
+                Ok(vec![])
+            }
+            async fn movie_detail(&self, id: u64) -> CoreResult<TmdbMovieDetail> {
+                self.movie_detail_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(TmdbMovieDetail {
+                    tmdb_id: id,
+                    title: "Classic Film".into(),
+                    tagline: None,
+                    overview: String::new(),
+                    year: Some(1999),
+                    runtime_minutes: Some(120),
+                    rating: Some(8.5),
+                    genres: vec![],
+                    poster_path: None,
+                    backdrop_path: Some("/classic-backdrop.jpg".into()),
+                    cast: vec![],
+                })
+            }
+            async fn tv_detail(&self, _: u64) -> CoreResult<TmdbTvDetail> {
+                unreachable!()
+            }
+            async fn tv_season_episodes(&self, _: u64, _: u32) -> CoreResult<Vec<TmdbEpisode>> {
+                Ok(vec![])
+            }
+            async fn tv_external_tvdb_id(&self, _: u64) -> CoreResult<Option<u64>> {
+                Ok(None)
+            }
+        }
+
+        struct NoBackdropJellyfin;
+
+        #[async_trait]
+        impl JellyfinClient for NoBackdropJellyfin {
+            fn base_url(&self) -> &str {
+                "http://127.0.0.1:8096"
+            }
+            async fn authenticate_by_name(&self, _: &str, _: &str) -> CoreResult<JellyfinAuthSession> {
+                unreachable!()
+            }
+            async fn resume_items(&self, _: &str, _: &str) -> CoreResult<Vec<JellyfinLibraryItem>> {
+                Ok(vec![JellyfinLibraryItem {
+                    genres: vec![],
+                    id: "jf-classic".into(),
+                    item_type: "Movie".into(),
+                    name: "Classic Film".into(),
+                    series_name: None,
+                    series_id: None,
+                    season_number: None,
+                    episode_number: None,
+                    overview: None,
+                    year: Some(1999),
+                    tmdb_id: Some(603),
+                    tvdb_id: None,
+                    position_ticks: 100_000_000,
+                    runtime_ticks: 7_200_000_000,
+                    has_backdrop: false,
+                }])
+            }
+            async fn next_up_items(&self, _: &str, _: &str) -> CoreResult<Vec<JellyfinLibraryItem>> {
+                Ok(vec![])
+            }
+            async fn list_movies(&self, _: &str) -> CoreResult<Vec<JellyfinLibraryItem>> {
+                self.resume_items("", "").await
+            }
+            async fn list_series(&self, _: &str) -> CoreResult<Vec<JellyfinLibraryItem>> {
+                Ok(vec![])
+            }
+            async fn list_series_episodes(
+                &self,
+                _: &str,
+                _: Option<&str>,
+                _: &str,
+            ) -> CoreResult<Vec<JellyfinLibraryItem>> {
+                Ok(vec![])
+            }
+            async fn get_item_detail(
+                &self,
+                _: &str,
+                _: Option<&str>,
+                _: &str,
+            ) -> CoreResult<JellyfinItemDetail> {
+                unreachable!()
+            }
+            async fn get_media_segments(&self, _: &str, _: &str) -> CoreResult<Vec<MediaSegment>> {
+                Ok(vec![])
+            }
+            async fn report_playback(&self, _: &str, _: &JellyfinPlaybackReport) -> CoreResult<()> {
+                Ok(())
+            }
+            async fn trigger_library_refresh_safe(&self, _: &str) -> CoreResult<bool> {
+                Ok(true)
+            }
+        }
+
+        let tmdb = Arc::new(CountingTmdb {
+            movie_detail_calls: AtomicUsize::new(0),
+        });
+        let engine = CatalogEngine::new(
+            Arc::clone(&tmdb) as Arc<dyn TmdbClient>,
+            Arc::new(NoBackdropJellyfin),
+            None,
+            None,
+            None,
+        );
+
+        let home1 = engine.home(Some("u1"), Some("tok")).await.unwrap();
+        let cw1 = home1
+            .rows
+            .iter()
+            .find(|r| r.id == "continue_watching")
+            .unwrap();
+        assert_eq!(
+            cw1.items[0].backdrop_url.as_deref(),
+            Some("https://image.tmdb.org/t/p/w1280/classic-backdrop.jpg")
+        );
+        assert_eq!(tmdb.movie_detail_calls.load(Ordering::SeqCst), 1);
+
+        // Second home load hits the in-memory backdrop cache with zero extra Seerr calls.
+        let home2 = engine.home(Some("u1"), Some("tok")).await.unwrap();
+        let cw2 = home2
+            .rows
+            .iter()
+            .find(|r| r.id == "continue_watching")
+            .unwrap();
+        assert_eq!(
+            cw2.items[0].backdrop_url.as_deref(),
+            Some("https://image.tmdb.org/t/p/w1280/classic-backdrop.jpg")
+        );
+        assert_eq!(tmdb.movie_detail_calls.load(Ordering::SeqCst), 1);
     }
 }

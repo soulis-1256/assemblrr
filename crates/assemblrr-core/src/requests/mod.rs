@@ -2479,6 +2479,7 @@ mod tests {
                 tvdb_id: None,
                 position_ticks: 0,
                 runtime_ticks: 93_000_000_000,
+                has_backdrop: true,
             }])
         }
         async fn list_series(&self, _: &str) -> CoreResult<Vec<JellyfinLibraryItem>> {
@@ -4067,6 +4068,7 @@ mod tests {
             tvdb_id: None,
             position_ticks: 0,
             runtime_ticks: 93_000_000_000,
+            has_backdrop: true,
         });
         *jf.scan_completed_start.lock().await =
             Some(SystemTime::UNIX_EPOCH + Duration::from_secs(20));

@@ -123,6 +123,7 @@ pub struct JellyfinLibraryItem {
     pub tvdb_id: Option<u64>,
     pub position_ticks: u64,
     pub runtime_ticks: u64,
+    pub has_backdrop: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
