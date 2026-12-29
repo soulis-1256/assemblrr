@@ -204,6 +204,8 @@ pub struct CreateRequestResponse {
     pub request_id: String,
     pub media_type: MediaType,
     pub tmdb_id: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
     pub status: String,
     pub message: String,
 }

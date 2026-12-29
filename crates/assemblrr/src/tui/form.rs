@@ -117,6 +117,38 @@ impl TextInput {
             format!("{left}▏{right}")
         }
     }
+
+    /// Renders with an inline cursor, horizontally windowing around the cursor
+    /// when the text exceeds `max_width` so the cursor is always visible.
+    pub fn render_with_cursor_window(&self, masked: bool, max_width: usize) -> String {
+        let full = self.render_with_cursor(masked);
+        let chars: Vec<char> = full.chars().collect();
+        if max_width == 0 || chars.len() <= max_width {
+            return full;
+        }
+        let cursor_idx = self.cursor.min(chars.len().saturating_sub(1));
+        if max_width <= 3 {
+            let start = cursor_idx.saturating_sub(max_width.saturating_sub(1));
+            return chars[start..(start + max_width).min(chars.len())]
+                .iter()
+                .collect();
+        }
+        let half = max_width / 2;
+        let mut start = cursor_idx.saturating_sub(half);
+        if start + max_width > chars.len() {
+            start = chars.len().saturating_sub(max_width);
+        }
+        let end = (start + max_width).min(chars.len());
+        let mut slice: Vec<char> = chars[start..end].to_vec();
+        if start > 0 && !slice.is_empty() {
+            slice[0] = '…';
+        }
+        if end < chars.len() && !slice.is_empty() {
+            let last = slice.len() - 1;
+            slice[last] = '…';
+        }
+        slice.into_iter().collect()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use assemblrr_protocol::HealthResponse;
+use assemblrr_protocol::{DaemonInfoResponse, HealthResponse};
 use axum::extract::{Query, State};
 use axum::Json;
 use serde::Deserialize;
@@ -50,6 +50,19 @@ pub async fn daemon_ping(State(state): State<Arc<AppState>>) -> Json<Value> {
         "daemon_port": state.port,
         "installed": cfg.as_ref().map(|c| c.installed).unwrap_or(false),
     }))
+}
+
+/// Authenticated local-admin daemon runtime overview (bind address, reachable LAN
+/// addresses, uptime, and currently connected/active clients).
+pub async fn daemon_info(State(state): State<Arc<AppState>>) -> Json<DaemonInfoResponse> {
+    Json(DaemonInfoResponse {
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        bind_addr: state.bind_ip.to_string(),
+        daemon_port: state.port,
+        lan_addresses: state.lan_addresses(),
+        uptime_secs: state.uptime_secs(),
+        clients: state.connected_clients_snapshot(),
+    })
 }
 
 /// Authenticated graceful shutdown trigger used by `assemblrr daemon stop`.

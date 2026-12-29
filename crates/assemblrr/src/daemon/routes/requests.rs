@@ -3,13 +3,13 @@ use std::time::Duration;
 
 use assemblrr_protocol::{
     CancelRequestResponse, CreateRequestPayload, CreateRequestResponse, DeleteLibraryResponse,
-    DownloadsResponse, MediaType, PendingRequestsResponse, RetrySearchPayload, RetrySearchResponse,
-    TransferLimits,
+    DownloadsResponse, MediaType, PendingRequestsResponse, RecordHistoryRequest,
+    RequestHistoryStatus, RetrySearchPayload, RetrySearchResponse, TransferLimits, WsEvent,
 };
-use axum::extract::{Path, State};
-use axum::http::HeaderMap;
+use axum::extract::{Extension, Path, State};
 use axum::Json;
 
+use crate::daemon::auth::CinemaAuth;
 use crate::daemon::error::DaemonApiError;
 use crate::daemon::state::AppState;
 
@@ -27,10 +27,45 @@ fn spawn_followup_queue_polls(state: Arc<AppState>) {
 
 pub async fn create_request(
     State(state): State<Arc<AppState>>,
+    Extension(auth): Extension<CinemaAuth>,
     Json(payload): Json<CreateRequestPayload>,
 ) -> Result<Json<CreateRequestResponse>, DaemonApiError> {
     let (engine, jf_key) = state.request_engine_and_jf_key().await;
     let res = engine.create_request(&payload).await?;
+
+    if let (Some(uid), Some(title)) = (
+        auth.user_id.as_deref().filter(|s| !s.is_empty()),
+        res.title.as_deref().filter(|s| !s.is_empty()),
+    ) {
+        let status = if res.status == "available" {
+            Some(RequestHistoryStatus::Completed)
+        } else {
+            Some(RequestHistoryStatus::Requested)
+        };
+        if state
+            .profiles
+            .record_history(
+                uid,
+                RecordHistoryRequest {
+                    title: title.to_string(),
+                    media_type: payload.media_type,
+                    tmdb_id: payload.tmdb_id,
+                    seasons: payload.seasons.clone().unwrap_or_default(),
+                    episodes: payload.episodes.clone().unwrap_or_default(),
+                    status,
+                    date: None,
+                },
+            )
+            .await
+            .is_ok()
+        {
+            state.events.publish(WsEvent::ProfileChanged {
+                user_id: uid.to_string(),
+                scope: "history".to_string(),
+            });
+        }
+    }
+
     let _ = engine.poll_and_broadcast(jf_key.as_deref()).await;
     spawn_followup_queue_polls(state);
     Ok(Json(res))
@@ -99,7 +134,7 @@ pub async fn retry_pending(
 
 pub async fn delete_library_item(
     State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
+    Extension(auth): Extension<CinemaAuth>,
     Path((media_type, tmdb_id)): Path<(String, u64)>,
 ) -> Result<Json<DeleteLibraryResponse>, DaemonApiError> {
     let parsed_type = match media_type.as_str() {
@@ -113,16 +148,24 @@ pub async fn delete_library_item(
         }
     };
     let (engine, cfg_jf_key) = state.request_engine_and_jf_key().await;
-    let header_tok = headers
-        .get("x-jellyfin-token")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned);
-    let jf_token = cfg_jf_key.or(header_tok);
+    let jf_token = cfg_jf_key.or(auth.jf_token);
     let res = engine
         .delete_library_item(parsed_type, tmdb_id, jf_token.as_deref())
         .await?;
+    if res.deleted {
+        if let Some(uid) = auth.user_id.as_deref().filter(|s| !s.is_empty()) {
+            if let Ok((true, _)) = state
+                .profiles
+                .mark_history_status(uid, parsed_type, tmdb_id, RequestHistoryStatus::Removed)
+                .await
+            {
+                state.events.publish(WsEvent::ProfileChanged {
+                    user_id: uid.to_string(),
+                    scope: "history".to_string(),
+                });
+            }
+        }
+    }
     let _ = engine.poll_and_broadcast(jf_token.as_deref()).await;
     // The scan watcher will notify clients and reconcile Seerr after Jellyfin finishes.
     Ok(Json(res))

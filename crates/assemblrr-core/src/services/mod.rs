@@ -24,5 +24,4 @@ pub use seerr::{
     build_seerr_arr_payload, resolve_seerr_profile, ReqwestSeerrClient, ReqwestSeerrMetadataClient,
 };
 pub use sonarr::ReqwestSonarrClient;
-pub use tmdb::ReqwestTmdbClient;
 pub use traits::*;

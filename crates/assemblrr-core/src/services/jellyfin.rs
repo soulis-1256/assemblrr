@@ -12,19 +12,49 @@ use crate::error::{CoreError, CoreResult};
 use crate::services::traits::{
     parse_provider_u64, JellyfinAuthSession, JellyfinChapter, JellyfinClient, JellyfinItemDetail,
     JellyfinLibraryItem, JellyfinMediaStream, JellyfinPlaybackReport, JellyfinTrickplayMeta,
+    JellyfinUserInfo,
 };
 pub use crate::services::traits::LibraryScanStatus;
+
+fn sanitize_mediabrowser_attr(raw: &str, fallback: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control() && *c != '"' && *c != ',' && *c != '\\')
+        .take(80)
+        .collect();
+    if cleaned.is_empty() {
+        fallback.to_string()
+    } else {
+        cleaned
+    }
+}
+
+/// Builds a Jellyfin 12.4+ compliant `Authorization: MediaBrowser ...` header
+/// for a specific device identity so concurrent clients do not overwrite each
+/// other's Jellyfin session tokens.
+pub fn build_mediabrowser_header_for_device(
+    device_id: &str,
+    device_name: &str,
+    token: Option<&str>,
+) -> String {
+    let dev_id = sanitize_mediabrowser_attr(device_id, "assemblrr-v2");
+    let dev_name = sanitize_mediabrowser_attr(device_name, "assemblrr-daemon");
+    match token.map(str::trim).filter(|t| !t.is_empty()) {
+        Some(tok) => format!(
+            "MediaBrowser Client=\"assemblrr\", Device=\"{dev_name}\", DeviceId=\"{dev_id}\", Version=\"2.0\", Token=\"{tok}\""
+        ),
+        None => format!(
+            "MediaBrowser Client=\"assemblrr\", Device=\"{dev_name}\", DeviceId=\"{dev_id}\", Version=\"2.0\""
+        ),
+    }
+}
 
 /// Builds the Jellyfin 12.4+ compliant `Authorization: MediaBrowser ...` header.
 ///
 /// Legacy `X-Emby-Token` headers are never used.
 pub fn build_mediabrowser_header(token: Option<&str>) -> String {
-    match token.map(str::trim).filter(|t| !t.is_empty()) {
-        Some(tok) => format!(
-            "MediaBrowser Client=\"assemblrr\", Device=\"assemblrr-daemon\", DeviceId=\"assemblrr-v2\", Version=\"2.0\", Token=\"{tok}\""
-        ),
-        None => "MediaBrowser Client=\"assemblrr\", Device=\"assemblrr-daemon\", DeviceId=\"assemblrr-v2\", Version=\"2.0\"".to_string(),
-    }
+    build_mediabrowser_header_for_device("assemblrr-v2", "assemblrr-daemon", token)
 }
 
 pub struct ReqwestJellyfinClient {
@@ -730,10 +760,26 @@ impl JellyfinClient for ReqwestJellyfinClient {
         username: &str,
         password: &str,
     ) -> CoreResult<JellyfinAuthSession> {
+        self.authenticate_by_name_with_device(username, password, None, None)
+            .await
+    }
+
+    async fn authenticate_by_name_with_device(
+        &self,
+        username: &str,
+        password: &str,
+        device_id: Option<&str>,
+        device_name: Option<&str>,
+    ) -> CoreResult<JellyfinAuthSession> {
+        let auth_header = build_mediabrowser_header_for_device(
+            device_id.unwrap_or("assemblrr-v2"),
+            device_name.unwrap_or("assemblrr-daemon"),
+            None,
+        );
         let resp = self
             .http
             .post(format!("{}/Users/AuthenticateByName", self.base_url))
-            .header("Authorization", build_mediabrowser_header(None))
+            .header("Authorization", auth_header)
             .json(&json!({
                 "Username": username,
                 "Pw": password,
@@ -766,6 +812,16 @@ impl JellyfinClient for ReqwestJellyfinClient {
             user_id: parsed.user.id,
             username: parsed.user.name,
             server_id: parsed.server_id.unwrap_or_default(),
+            is_admin: parsed.user.policy.is_administrator,
+        })
+    }
+
+    async fn get_current_user(&self, token: &str) -> CoreResult<JellyfinUserInfo> {
+        let user: RawUser = self.get_json("/Users/Me", Some(token)).await?;
+        Ok(JellyfinUserInfo {
+            user_id: user.id,
+            username: user.name,
+            is_admin: user.policy.is_administrator,
         })
     }
 
@@ -986,12 +1042,13 @@ impl JellyfinClient for ReqwestJellyfinClient {
             PlaybackEventState::Progress | PlaybackEventState::Pause => "/Sessions/Playing/Progress",
             PlaybackEventState::Stop => "/Sessions/Playing/Stopped",
         };
+        let play_method = report.play_method.as_deref().unwrap_or("DirectPlay");
         let mut body = json!({
             "ItemId": report.item_id,
             "PositionTicks": report.position_ticks,
             "IsPaused": report.is_paused,
             "CanSeek": true,
-            "PlayMethod": "DirectPlay",
+            "PlayMethod": play_method,
         });
         if let Some(ms) = &report.media_source_id {
             body["MediaSourceId"] = json!(ms);
@@ -1134,11 +1191,20 @@ struct RawAuthResponse {
     user: RawUser,
 }
 
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct RawUserPolicy {
+    #[serde(default)]
+    is_administrator: bool,
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct RawUser {
     id: String,
     name: String,
+    #[serde(default)]
+    policy: RawUserPolicy,
 }
 
 #[derive(Deserialize)]

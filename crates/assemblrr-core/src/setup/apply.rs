@@ -285,7 +285,6 @@ pub fn config_from_answers(
             connections: usenet_connections,
         },
         endpoints: existing.map(|c| c.endpoints.clone()).unwrap_or_default(),
-        tmdb: existing.map(|c| c.tmdb.clone()).unwrap_or_default(),
     })
 }
 
@@ -1743,7 +1742,7 @@ fn current_gid() -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{EndpointsConfig, TmdbConfig};
+    use crate::config::EndpointsConfig;
 
     fn installed_cfg() -> Config {
         Config {
@@ -1782,7 +1781,6 @@ mod tests {
             },
             usenet: UsenetConfig::default(),
             endpoints: EndpointsConfig::default(),
-            tmdb: TmdbConfig::default(),
         }
     }
 

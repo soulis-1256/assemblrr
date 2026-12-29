@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use assemblrr_core::services::{JellyfinClient, ReqwestSeerrClient};
+use assemblrr_core::services::ReqwestSeerrClient;
 use assemblrr_protocol::WsEvent;
 use tracing::warn;
 
@@ -254,7 +254,7 @@ pub(super) async fn watch(state: Arc<AppState>) {
         let Some(changed) = watch.last_change(&cfg.paths.media_dir).await else {
             continue;
         };
-        let Ok(status) = jf.library_scan_status(&token).await else {
+        let Ok(Some(status)) = jf.library_scan_status(&token).await else {
             continue;
         };
         if status.busy {

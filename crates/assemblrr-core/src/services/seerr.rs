@@ -454,6 +454,17 @@ impl ReqwestSeerrMetadataClient {
         }
     }
 
+    pub fn unconfigured() -> Self {
+        Self {
+            http: Client::new(),
+            base_url: String::new(),
+            install_dir: None,
+            api_key_override: None,
+            list_cache: Arc::new(RwLock::new(HashMap::new())),
+            tvdb_cache: Arc::new(RwLock::new(HashMap::new())),
+        }
+    }
+
     fn resolve_api_key(&self) -> CoreResult<String> {
         if let Some(k) = &self.api_key_override {
             if !k.trim().is_empty() {
@@ -464,12 +475,15 @@ impl ReqwestSeerrMetadataClient {
             if let Some(k) = read_seerr_api_key(dir) {
                 return Ok(k);
             }
+            return Err(CoreError::Upstream {
+                service: "seerr".to_string(),
+                message: "Discovery service (Seerr) is starting up — try again in a few seconds."
+                    .to_string(),
+            });
         }
-        Err(CoreError::Upstream {
-            service: "seerr".to_string(),
-            message: "Discovery service (Seerr) is starting up — try again in a few seconds."
-                .to_string(),
-        })
+        Err(CoreError::NotConfigured(
+            "Discovery service (Seerr) is not installed yet — complete setup first.".to_string(),
+        ))
     }
 
     async fn get_json<T: DeserializeOwned>(&self, path: &str) -> CoreResult<T> {
@@ -484,7 +498,7 @@ impl ReqwestSeerrMetadataClient {
             .await
             .map_err(|e| {
                 let msg = if e.is_connect() || e.is_timeout() {
-                    "Discovery service (Seerr) is starting up or offline — check Stack Health."
+                    "Discovery service (Seerr) is starting up or offline — try again in a moment."
                         .to_string()
                 } else {
                     e.to_string()

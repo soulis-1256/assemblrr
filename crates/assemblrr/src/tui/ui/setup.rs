@@ -21,16 +21,30 @@ pub fn draw_setup_wizard(f: &mut Frame, app: &App, area: Rect) {
         return;
     };
 
-    let cols = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Length(28), Constraint::Min(46)])
-        .split(area);
+    if area.width >= 84 {
+        let cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Length(26), Constraint::Min(50)])
+            .split(area);
 
-    draw_wizard_sidebar(f, form, cols[0]);
-    if form.review_step {
-        draw_wizard_review(f, app, form, cols[1]);
+        draw_wizard_sidebar(f, form, cols[0]);
+        if form.review_step {
+            draw_wizard_review(f, app, form, cols[1]);
+        } else {
+            draw_form_fields_panel(f, app, form, cols[1], false, true);
+        }
     } else {
-        draw_form_fields_panel(f, app, form, cols[1], false, true);
+        let stacked = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(3), Constraint::Min(6)])
+            .split(area);
+
+        draw_wizard_compact_bar(f, form, stacked[0]);
+        if form.review_step {
+            draw_wizard_review(f, app, form, stacked[1]);
+        } else {
+            draw_form_fields_panel(f, app, form, stacked[1], false, true);
+        }
     }
 
     if form.picker.is_some() {
@@ -38,10 +52,62 @@ pub fn draw_setup_wizard(f: &mut Frame, app: &App, area: Rect) {
     }
 }
 
+fn draw_wizard_compact_bar(f: &mut Frame, form: &SchemaForm, area: Rect) {
+    let total = form.schema.steps.len() + 1;
+    let current = if form.review_step {
+        total
+    } else {
+        form.step_idx + 1
+    };
+    let step_name = if form.review_step {
+        "Review & Start".to_string()
+    } else {
+        form.current_step()
+            .map(|s| s.title.clone())
+            .unwrap_or_default()
+    };
+
+    let pf = &form.schema.preflight;
+    let docker_ok = pf.docker_available && pf.docker_compose_available;
+    let inner_w = usize::from(area.width.saturating_sub(2));
+
+    let mut spans = vec![
+        Span::styled(
+            format!(" Step {current}/{total}: "),
+            Style::default()
+                .fg(theme::ACCENT)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            theme::truncate_str(&step_name, inner_w.saturating_sub(28).max(12)),
+            Style::default()
+                .fg(theme::TEXT)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("  · ", Style::default().fg(theme::MUTED)),
+        Span::styled(
+            if docker_ok { "Docker ✓" } else { "Docker ✗" },
+            Style::default().fg(if docker_ok { theme::OK } else { theme::ERR }),
+        ),
+    ];
+
+    if inner_w >= 54 {
+        let adv = if form.show_advanced {
+            " · All fields"
+        } else {
+            " · 'a' adv"
+        };
+        spans.push(Span::styled(adv, Style::default().fg(theme::WARN)));
+    }
+
+    let bar = Paragraph::new(Line::from(spans)).block(theme::panel("Setup Progress", false));
+    f.render_widget(bar, area);
+}
+
 fn draw_wizard_sidebar(f: &mut Frame, form: &SchemaForm, area: Rect) {
     let rows = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Min(10), Constraint::Length(9)])
+        .constraints([Constraint::Min(8), Constraint::Length(9)])
         .split(area);
 
     let mut items: Vec<ListItem> = form
@@ -75,7 +141,10 @@ fn draw_wizard_sidebar(f: &mut Frame, form: &SchemaForm, area: Rect) {
             };
             ListItem::new(Line::from(vec![
                 marker,
-                Span::styled(format!("{}. {}", i + 1, step.title), title_style),
+                Span::styled(
+                    theme::truncate_str(&format!("{}. {}", i + 1, step.title), 22),
+                    title_style,
+                ),
             ]))
         })
         .collect();
@@ -121,7 +190,7 @@ fn draw_wizard_sidebar(f: &mut Frame, form: &SchemaForm, area: Rect) {
     let mode_label = if form.show_advanced {
         "Showing all fields"
     } else {
-        "Express ('a' for advanced)"
+        "Express ('a' advanced)"
     };
     let preflight_lines = vec![
         Line::from(vec![
@@ -138,7 +207,10 @@ fn draw_wizard_sidebar(f: &mut Frame, form: &SchemaForm, area: Rect) {
         ]),
         Line::from(vec![
             Span::styled("TZ:      ", Style::default().fg(theme::MUTED)),
-            Span::styled(pf.timezone.clone(), Style::default().fg(theme::SUBTLE)),
+            Span::styled(
+                theme::truncate_str(&pf.timezone, 15),
+                Style::default().fg(theme::SUBTLE),
+            ),
         ]),
         Line::from(vec![
             Span::styled("Disks:   ", Style::default().fg(theme::MUTED)),
@@ -186,28 +258,61 @@ pub fn draw_form_fields_panel(
     let inner = block.inner(area);
     f.render_widget(block, area);
 
+    let inner_w = usize::from(inner.width.max(1));
+    let desc_lines = if step.description.trim().is_empty() {
+        0u16
+    } else {
+        (step.description.chars().count().div_ceil(inner_w) as u16).clamp(1, 3)
+    };
     let has_banner = form.banner.is_some();
+    let details_h = if inner.height >= 17 {
+        5
+    } else if inner.height >= 12 {
+        4
+    } else if inner.height >= 9 {
+        3
+    } else {
+        0
+    };
+
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(3),
+            Constraint::Length(desc_lines),
             Constraint::Length(if has_banner { 2 } else { 0 }),
-            Constraint::Min(6),
-            Constraint::Length(4),
+            Constraint::Min(4),
+            Constraint::Length(details_h),
         ])
         .split(inner);
 
-    let desc = Paragraph::new(step.description.as_str())
-        .style(Style::default().fg(theme::SUBTLE))
-        .wrap(Wrap { trim: true });
-    f.render_widget(desc, chunks[0]);
+    if desc_lines > 0 {
+        let desc = Paragraph::new(step.description.as_str())
+            .style(Style::default().fg(theme::SUBTLE))
+            .wrap(Wrap { trim: true });
+        f.render_widget(desc, chunks[0]);
+    }
 
     if let Some((msg, ok)) = &form.banner {
         let color = if *ok { theme::OK } else { theme::ERR };
         let p = Paragraph::new(format!(" {msg}"))
-            .style(Style::default().fg(color).add_modifier(Modifier::BOLD));
+            .style(Style::default().fg(color).add_modifier(Modifier::BOLD))
+            .wrap(Wrap { trim: true });
         f.render_widget(p, chunks[1]);
     }
+
+    // Use a single-row key/value layout when wide enough, and switch cleanly to
+    // a stacked 2-line layout on narrow terminals so field values are never cut off.
+    let single_line = inner_w >= 58;
+    let label_w = if single_line {
+        (inner_w * 42 / 100).clamp(18, 30)
+    } else {
+        inner_w.saturating_sub(2)
+    };
+    let val_w = if single_line {
+        inner_w.saturating_sub(label_w + 3).max(10)
+    } else {
+        inner_w.saturating_sub(4).max(10)
+    };
 
     let mut items = Vec::with_capacity(visible.len());
     for (idx, field) in visible.iter().enumerate() {
@@ -218,9 +323,9 @@ pub fn draw_form_fields_panel(
 
         let val_text = if is_editing {
             let masked = field.field_type == FieldType::Password && !form.reveal_secret;
-            form.text_input.render_with_cursor(masked)
+            form.text_input.render_with_cursor_window(masked, val_w)
         } else {
-            form.display_value(field)
+            theme::truncate_str(&form.display_value(field), val_w)
         };
 
         let label_color = if err.is_some() {
@@ -254,26 +359,45 @@ pub fn draw_form_fields_panel(
         } else {
             ""
         };
+        let label_raw = format!("{}{}", field.label, req_tag);
+        let label_style = Style::default().fg(label_color).add_modifier(if selected {
+            Modifier::BOLD
+        } else {
+            Modifier::empty()
+        });
 
-        let mut lines = vec![Line::from(vec![
-            Span::styled(
-                if selected { "▸ " } else { "  " },
-                Style::default().fg(theme::ACCENT),
-            ),
-            Span::styled(
-                format!("{:<32}", format!("{}{}", field.label, req_tag)),
-                Style::default().fg(label_color).add_modifier(if selected {
-                    Modifier::BOLD
-                } else {
-                    Modifier::empty()
-                }),
-            ),
-            Span::styled(val_text, Style::default().fg(val_color)),
-        ])];
+        let mut lines = if single_line {
+            let fitted_label = theme::truncate_str(&label_raw, label_w);
+            vec![Line::from(vec![
+                Span::styled(
+                    if selected { "▸ " } else { "  " },
+                    Style::default().fg(theme::ACCENT),
+                ),
+                Span::styled(
+                    format!("{:<width$} ", fitted_label, width = label_w),
+                    label_style,
+                ),
+                Span::styled(val_text, Style::default().fg(val_color)),
+            ])]
+        } else {
+            vec![
+                Line::from(vec![
+                    Span::styled(
+                        if selected { "▸ " } else { "  " },
+                        Style::default().fg(theme::ACCENT),
+                    ),
+                    Span::styled(theme::truncate_str(&label_raw, label_w), label_style),
+                ]),
+                Line::from(vec![
+                    Span::styled("    ", Style::default()),
+                    Span::styled(val_text, Style::default().fg(val_color)),
+                ]),
+            ]
+        };
 
         if let Some(err_msg) = err {
             lines.push(Line::from(Span::styled(
-                format!("    ✗ {err_msg}"),
+                theme::truncate_str(&format!("    ✗ {err_msg}"), inner_w),
                 Style::default().fg(theme::ERR),
             )));
         }
@@ -293,6 +417,10 @@ pub fn draw_form_fields_panel(
     let list = List::new(items);
     f.render_stateful_widget(list, chunks[2], &mut list_state);
 
+    if details_h == 0 {
+        return;
+    }
+
     // Bottom contextual help for focused field
     let mut help_lines = Vec::new();
     if !focused {
@@ -302,10 +430,12 @@ pub fn draw_form_fields_panel(
         )));
     } else if let Some(field) = form.selected_field() {
         if let Some(desc) = &field.description {
-            help_lines.push(Line::from(Span::styled(
-                desc.clone(),
-                Style::default().fg(theme::SUBTLE),
-            )));
+            if details_h >= 4 {
+                help_lines.push(Line::from(Span::styled(
+                    desc.clone(),
+                    Style::default().fg(theme::SUBTLE),
+                )));
+            }
         }
         let tip = if form.is_field_readonly(field) {
             "Locked after initial setup"
@@ -316,21 +446,21 @@ pub fn draw_form_fields_panel(
                 FieldType::MultiSelect => "Space or Enter: open checklist",
                 FieldType::Password => {
                     if form.editing_text {
-                        "Enter: save  ·  Esc: cancel  ·  Ctrl+R: reveal/mask"
+                        "Enter: save · Esc: cancel · Ctrl+R: reveal"
                     } else {
-                        "Space or Enter: edit password  ·  Ctrl+R: reveal/mask"
+                        "Space/Enter: edit · Ctrl+R: reveal/mask"
                     }
                 }
                 FieldType::Path => {
                     if form.can_pick_disk() {
-                        "Space or Enter: edit path  ·  d: pick mounted disk"
+                        "Space/Enter: edit path · d: pick disk"
                     } else {
                         "Space or Enter: edit path"
                     }
                 }
                 FieldType::Text => {
                     if form.editing_text {
-                        "Enter: save  ·  Esc: cancel  ·  ←/→: move cursor  ·  Ctrl+U: clear"
+                        "Enter: save · Esc: cancel · Ctrl+U: clear"
                     } else {
                         "Space or Enter: edit value"
                     }
@@ -355,7 +485,7 @@ fn draw_wizard_review(f: &mut Frame, app: &App, form: &SchemaForm, area: Rect) {
 
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(2), Constraint::Min(6), Constraint::Length(2)])
+        .constraints([Constraint::Length(2), Constraint::Min(4), Constraint::Length(2)])
         .split(inner);
 
     let intro = Paragraph::new(
@@ -365,39 +495,79 @@ fn draw_wizard_review(f: &mut Frame, app: &App, form: &SchemaForm, area: Rect) {
     .wrap(Wrap { trim: true });
     f.render_widget(intro, chunks[0]);
 
+    let tbl_w = usize::from(chunks[1].width);
+    let wide = tbl_w >= 66;
     let summary = form.summary_rows();
-    let rows: Vec<Row> = summary
-        .iter()
-        .map(|(step, field, value)| {
-            Row::new(vec![
-                Span::styled(step.clone(), Style::default().fg(theme::MUTED)),
-                Span::styled(field.clone(), Style::default().fg(theme::TEXT)),
-                Span::styled(value.clone(), Style::default().fg(theme::ACCENT_ALT)),
-            ])
-        })
-        .collect();
+
+    let (header, widths, rows): (Row, Vec<Constraint>, Vec<Row>) = if wide {
+        let val_w = tbl_w.saturating_sub(16 + 24 + 2).max(16);
+        let rows = summary
+            .iter()
+            .map(|(step, field, value)| {
+                Row::new(vec![
+                    Span::styled(
+                        theme::truncate_str(step, 16),
+                        Style::default().fg(theme::MUTED),
+                    ),
+                    Span::styled(
+                        theme::truncate_str(field, 24),
+                        Style::default().fg(theme::TEXT),
+                    ),
+                    Span::styled(
+                        theme::truncate_str(value, val_w),
+                        Style::default().fg(theme::ACCENT_ALT),
+                    ),
+                ])
+            })
+            .collect();
+        (
+            Row::new(vec!["Section", "Setting", "Value"]),
+            vec![
+                Constraint::Length(16),
+                Constraint::Length(24),
+                Constraint::Min(16),
+            ],
+            rows,
+        )
+    } else {
+        let field_w = (tbl_w * 46 / 100).max(14);
+        let val_w = tbl_w.saturating_sub(field_w + 1).max(12);
+        let rows = summary
+            .iter()
+            .map(|(_, field, value)| {
+                Row::new(vec![
+                    Span::styled(
+                        theme::truncate_str(field, field_w),
+                        Style::default().fg(theme::TEXT),
+                    ),
+                    Span::styled(
+                        theme::truncate_str(value, val_w),
+                        Style::default().fg(theme::ACCENT_ALT),
+                    ),
+                ])
+            })
+            .collect();
+        (
+            Row::new(vec!["Setting", "Value"]),
+            vec![Constraint::Length(field_w as u16), Constraint::Min(12)],
+            rows,
+        )
+    };
 
     let mut table_state = TableState::default();
     if !rows.is_empty() {
         table_state.select(Some(form.review_selected.min(rows.len() - 1)));
     }
 
-    let table = Table::new(
-        rows,
-        [
-            Constraint::Length(18),
-            Constraint::Length(28),
-            Constraint::Min(20),
-        ],
-    )
-    .header(
-        Row::new(vec!["Section", "Setting", "Value"]).style(
-            Style::default()
-                .fg(theme::ACCENT)
-                .add_modifier(Modifier::BOLD),
-        ),
-    )
-    .row_highlight_style(theme::highlight_style());
+    let table = Table::new(rows, widths)
+        .header(
+            header.style(
+                Style::default()
+                    .fg(theme::ACCENT)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        )
+        .row_highlight_style(theme::highlight_style());
     f.render_stateful_widget(table, chunks[1], &mut table_state);
 
     let footer = if let Some(busy) = app.visible_busy_label() {
@@ -423,11 +593,13 @@ pub fn draw_form_picker_modal(f: &mut Frame, form: &SchemaForm, area: Rect) {
     let Some((kind, selected_idx)) = &form.picker else {
         return;
     };
-    let modal_area = theme::centered_rect(64, 62, area);
+    let modal_area = theme::modal_rect(66, 20, area);
     f.render_widget(Clear, modal_area);
+    let inner_w = usize::from(modal_area.width.saturating_sub(2)).max(12);
 
     let (title, items): (String, Vec<ListItem>) = match kind {
         PickerKind::DiskPicker => {
+            let mount_w = inner_w.saturating_sub(24).clamp(10, 24);
             let items = form
                 .schema
                 .preflight
@@ -437,14 +609,15 @@ pub fn draw_form_picker_modal(f: &mut Frame, form: &SchemaForm, area: Rect) {
                 .map(|(i, d)| {
                     let sel = i == *selected_idx;
                     let text = format!(
-                        "{} {:<24} {} free / {} ({})",
+                        "{} {:<mw$} {} free / {} ({})",
                         if sel { "▸" } else { " " },
-                        d.mount_point,
+                        theme::truncate_str(&d.mount_point, mount_w),
                         theme::format_bytes(d.available_bytes),
                         theme::format_bytes(d.total_bytes),
-                        d.filesystem
+                        d.filesystem,
+                        mw = mount_w,
                     );
-                    let item = ListItem::new(text);
+                    let item = ListItem::new(theme::truncate_str(&text, inner_w));
                     if sel {
                         item.style(theme::highlight_style())
                     } else {
@@ -452,7 +625,7 @@ pub fn draw_form_picker_modal(f: &mut Frame, form: &SchemaForm, area: Rect) {
                     }
                 })
                 .collect();
-            ("Choose Mounted Disk for Media Library".to_string(), items)
+            ("Choose Mounted Disk".to_string(), items)
         }
         PickerKind::Select => {
             let field = form.selected_field();
@@ -476,7 +649,7 @@ pub fn draw_form_picker_modal(f: &mut Frame, form: &SchemaForm, area: Rect) {
                                     Style::default().fg(theme::ACCENT),
                                 ),
                                 Span::styled(
-                                    o.label.clone(),
+                                    theme::truncate_str(&o.label, inner_w.saturating_sub(6)),
                                     Style::default().fg(theme::TEXT).add_modifier(if sel {
                                         Modifier::BOLD
                                     } else {
@@ -486,7 +659,10 @@ pub fn draw_form_picker_modal(f: &mut Frame, form: &SchemaForm, area: Rect) {
                             ])];
                             if let Some(desc) = &o.description {
                                 lines.push(Line::from(Span::styled(
-                                    format!("       {desc}"),
+                                    format!(
+                                        "       {}",
+                                        theme::truncate_str(desc, inner_w.saturating_sub(7))
+                                    ),
                                     Style::default().fg(theme::SUBTLE),
                                 )));
                             }
@@ -505,7 +681,13 @@ pub fn draw_form_picker_modal(f: &mut Frame, form: &SchemaForm, area: Rect) {
         PickerKind::MultiSelect => {
             let field = form.selected_field();
             let title = field
-                .map(|f| format!("{} (Space to toggle, Enter when done)", f.label))
+                .map(|f| {
+                    if inner_w >= 46 {
+                        format!("{} (Space toggle, Enter done)", f.label)
+                    } else {
+                        f.label.clone()
+                    }
+                })
                 .unwrap_or_else(|| "Multi-Select".to_string());
             let chosen = field
                 .and_then(|f| form.answers.get_str_list(&f.id))
@@ -532,7 +714,10 @@ pub fn draw_form_picker_modal(f: &mut Frame, form: &SchemaForm, area: Rect) {
                                         theme::MUTED
                                     }),
                                 ),
-                                Span::styled(o.label.clone(), Style::default().fg(theme::TEXT)),
+                                Span::styled(
+                                    theme::truncate_str(&o.label, inner_w.saturating_sub(8)),
+                                    Style::default().fg(theme::TEXT),
+                                ),
                             ]));
                             if sel {
                                 item.style(Style::default().bg(theme::SURFACE_HL))
@@ -562,12 +747,12 @@ pub fn draw_apply_progress(f: &mut Frame, app: &App, progress: &ApplyProgressSta
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(3),
-            Constraint::Length(3),
-            Constraint::Min(8),
+            Constraint::Length(2),
+            Constraint::Min(5),
             Constraint::Length(if progress.warnings.is_empty() && progress.error.is_none() {
                 2
             } else {
-                6
+                5
             }),
         ])
         .split(inner);
@@ -609,6 +794,11 @@ pub fn draw_apply_progress(f: &mut Frame, app: &App, progress: &ApplyProgressSta
         .wrap(Wrap { trim: true });
     f.render_widget(msg, chunks[1]);
 
+    let tbl_inner_w = usize::from(chunks[2].width.saturating_sub(2));
+    let svc_w = if tbl_inner_w >= 54 { 16 } else { 13 };
+    let st_w = if tbl_inner_w >= 54 { 13 } else { 11 };
+    let det_w = tbl_inner_w.saturating_sub(svc_w + st_w + 2).max(10);
+
     let rows: Vec<Row> = progress
         .services
         .iter()
@@ -616,13 +806,19 @@ pub fn draw_apply_progress(f: &mut Frame, app: &App, progress: &ApplyProgressSta
             let ready = st == "ready" || st == "healthy";
             let (icon, color) = theme::state_badge(st, ready);
             Row::new(vec![
-                Span::styled(format!(" {icon} {svc}"), Style::default().fg(color)),
                 Span::styled(
-                    theme::human_state_label(st, ready),
+                    theme::truncate_str(&format!(" {icon} {svc}"), svc_w),
                     Style::default().fg(color),
                 ),
                 Span::styled(
-                    detail.clone().unwrap_or_default(),
+                    theme::truncate_str(theme::human_state_label(st, ready), st_w),
+                    Style::default().fg(color),
+                ),
+                Span::styled(
+                    detail
+                        .as_deref()
+                        .map(|d| theme::truncate_str(d, det_w))
+                        .unwrap_or_default(),
                     Style::default().fg(theme::SUBTLE),
                 ),
             ])
@@ -631,13 +827,13 @@ pub fn draw_apply_progress(f: &mut Frame, app: &App, progress: &ApplyProgressSta
     let table = Table::new(
         rows,
         [
-            Constraint::Length(18),
-            Constraint::Length(15),
-            Constraint::Min(24),
+            Constraint::Length(svc_w as u16),
+            Constraint::Length(st_w as u16),
+            Constraint::Min(10),
         ],
     )
     .header(
-        Row::new(vec!["Service", "Status", "Details"]).style(
+        Row::new(vec![" Service", "Status", "Details"]).style(
             Style::default()
                 .fg(theme::ACCENT)
                 .add_modifier(Modifier::BOLD),
@@ -648,9 +844,9 @@ pub fn draw_apply_progress(f: &mut Frame, app: &App, progress: &ApplyProgressSta
 
     if let Some(err) = &progress.error {
         let p = Paragraph::new(format!("Couldn't finish: {err}"))
-        .style(Style::default().fg(theme::ERR))
-        .block(theme::panel("Setup Error", false))
-        .wrap(Wrap { trim: true });
+            .style(Style::default().fg(theme::ERR))
+            .block(theme::panel("Setup Error", false))
+            .wrap(Wrap { trim: true });
         f.render_widget(p, chunks[3]);
     } else if !progress.warnings.is_empty() {
         let lines: Vec<Line> = progress
@@ -668,7 +864,10 @@ pub fn draw_apply_progress(f: &mut Frame, app: &App, progress: &ApplyProgressSta
             .wrap(Wrap { trim: true });
         f.render_widget(p, chunks[3]);
     } else if progress.done {
-        let p = Paragraph::new(theme::hint_line(&[("Enter / Esc", "Open Dashboard")]));
+        let p = Paragraph::new(theme::fit_hint_line(
+            &[("Enter/Esc", "Open Dashboard")],
+            chunks[3].width,
+        ));
         f.render_widget(p, chunks[3]);
     } else {
         let p = Paragraph::new(" Waiting for services to finish configuring…")
@@ -681,12 +880,17 @@ pub fn draw_recovery_modal(f: &mut Frame, app: &App, area: Rect) {
     let Some(rec) = &app.setup_recovery else {
         return;
     };
-    let modal = theme::centered_rect(64, 52, area);
+    let modal = theme::modal_rect(62, 14, area);
     f.render_widget(Clear, modal);
 
     let block = theme::modal_block("Unfinished Setup", theme::WARN);
     let inner = block.inner(modal);
     f.render_widget(block, modal);
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(5), Constraint::Length(1)])
+        .split(inner);
 
     let completed = if rec.completed.is_empty() {
         "none yet".to_string()
@@ -720,14 +924,14 @@ pub fn draw_recovery_modal(f: &mut Frame, app: &App, area: Rect) {
             "Resume to pick up where it stopped, or edit your settings first.",
             Style::default().fg(theme::SUBTLE),
         )),
-        Line::from(""),
-        theme::hint_line(&[
-            ("r", "Resume"),
-            ("e", "Edit Settings"),
-            ("Esc", "Dismiss"),
-        ]),
     ];
 
     let p = Paragraph::new(lines).wrap(Wrap { trim: true });
-    f.render_widget(p, inner);
+    f.render_widget(p, chunks[0]);
+
+    let footer = theme::fit_hint_line(
+        &[("r", "Resume"), ("e", "Edit Settings"), ("Esc", "Dismiss")],
+        chunks[1].width,
+    );
+    f.render_widget(Paragraph::new(footer), chunks[1]);
 }

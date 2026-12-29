@@ -161,8 +161,8 @@ pub fn ensure_config_directories(install_dir: &Path) -> CoreResult<()> {
 mod tests {
     use super::*;
     use crate::config::{
-        AccountConfig, EndpointsConfig, FeaturesConfig, MediaConfig, PathsConfig, TmdbConfig,
-        UsenetConfig, VpnConfig,
+        AccountConfig, EndpointsConfig, FeaturesConfig, MediaConfig, PathsConfig, UsenetConfig,
+        VpnConfig,
     };
 
     fn sample_cfg() -> Config {
@@ -192,7 +192,6 @@ mod tests {
             features: FeaturesConfig::default(),
             usenet: UsenetConfig::default(),
             endpoints: EndpointsConfig::default(),
-            tmdb: TmdbConfig::default(),
         }
     }
 

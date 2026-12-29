@@ -6,7 +6,7 @@ pub mod state;
 
 use std::fs;
 use std::io::ErrorKind;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -16,7 +16,7 @@ use assemblrr_core::docker::{build_stack_status, CliDockerRunner, DockerRunner};
 use assemblrr_core::events::EventBus;
 use assemblrr_protocol::{HealthResponse, WsEvent};
 use axum::middleware;
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, patch, post};
 use axum::Router;
 use rand::Rng;
 use tokio::net::TcpListener;
@@ -24,7 +24,9 @@ use tokio::sync::Notify;
 use tower_http::trace::TraceLayer;
 use tracing::{info, warn};
 
-use crate::daemon::auth::{cors_denial_middleware, require_bearer_auth};
+use crate::daemon::auth::{
+    cors_denial_middleware, require_cinema_admin, require_cinema_auth, require_local_admin,
+};
 use crate::daemon::state::{core_services_settling, AppState};
 
 pub fn generate_daemon_token() -> String {
@@ -34,10 +36,11 @@ pub fn generate_daemon_token() -> String {
 }
 
 pub fn build_router(state: Arc<AppState>) -> Router {
-    let protected = Router::new()
+    // Tier 1: Local Admin — strictly loopback (127.0.0.1) + local daemon.token.
+    let local_admin = Router::new()
         .route("/v1/daemon/ping", get(routes::health::daemon_ping))
+        .route("/v1/daemon/info", get(routes::health::daemon_info))
         .route("/v1/daemon/shutdown", post(routes::health::daemon_shutdown))
-        .route("/v1/auth/login", post(routes::auth::login))
         .route("/v1/setup/schema", get(routes::setup::get_schema))
         .route("/v1/setup/verify/{step}", post(routes::setup::verify_step))
         .route("/v1/setup/apply", post(routes::setup::apply_setup))
@@ -57,6 +60,26 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             get(routes::stack::list_subtitle_providers)
                 .put(routes::stack::update_subtitle_providers),
         )
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_local_admin,
+        ));
+
+    // Tier 2a: Cinema Admin — requires local daemon.token OR Jellyfin Policy.IsAdministrator.
+    let cinema_admin = Router::new()
+        .route(
+            "/v1/library/{media_type}/{tmdb_id}",
+            delete(routes::requests::delete_library_item),
+        )
+        .route(
+            "/v1/downloads/limits",
+            get(routes::requests::get_transfer_limits)
+                .put(routes::requests::set_transfer_limits),
+        )
+        .layer(middleware::from_fn(require_cinema_admin));
+
+    // Tier 2: Cinema Client — accepts loopback daemon.token OR verified Jellyfin session token.
+    let cinema = Router::new()
         .route("/v1/catalog/home", get(routes::catalog::home))
         .route("/v1/catalog/search", get(routes::catalog::search))
         .route("/v1/catalog/movie/{tmdb_id}", get(routes::catalog::movie_detail))
@@ -68,16 +91,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/requests/{id}/search", post(routes::requests::retry_pending))
         .route("/v1/requests/search", post(routes::requests::retry_search))
         .route("/v1/requests/{id}", delete(routes::requests::cancel_request))
-        .route(
-            "/v1/library/{media_type}/{tmdb_id}",
-            delete(routes::requests::delete_library_item),
-        )
         .route("/v1/downloads", get(routes::requests::list_downloads))
-        .route(
-            "/v1/downloads/limits",
-            get(routes::requests::get_transfer_limits)
-                .put(routes::requests::set_transfer_limits),
-        )
         .route(
             "/v1/playback/{jellyfin_id}",
             get(routes::playback::get_playback_info),
@@ -86,24 +100,54 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/v1/playback/{jellyfin_id}/progress",
             post(routes::playback::report_progress),
         )
+        .route(
+            "/v1/profile/saved",
+            get(routes::profile::list_saved).put(routes::profile::upsert_saved),
+        )
+        .route(
+            "/v1/profile/saved/{key}",
+            delete(routes::profile::remove_saved),
+        )
+        .route(
+            "/v1/profile/history",
+            get(routes::profile::list_history)
+                .post(routes::profile::record_history)
+                .delete(routes::profile::clear_history),
+        )
+        .route(
+            "/v1/profile/history/status",
+            patch(routes::profile::update_history_status),
+        )
+        .merge(cinema_admin)
         .layer(middleware::from_fn_with_state(
             state.clone(),
-            require_bearer_auth,
+            require_cinema_auth,
         ));
 
     Router::new()
         .route("/v1/health", get(routes::health::health))
+        .route("/v1/auth/login", post(routes::auth::login))
         .route("/v1/events", get(routes::ws::ws_events))
-        .merge(protected)
+        .route(
+            "/v1/media/jellyfin/{*path}",
+            get(routes::media::proxy_jellyfin_media).head(routes::media::proxy_jellyfin_media),
+        )
+        .merge(local_admin)
+        .merge(cinema)
         .layer(middleware::from_fn(cors_denial_middleware))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
 }
 
-pub async fn run_daemon(port: u16, config_path: PathBuf, state_dir: PathBuf) -> Result<(), String> {
-    // Bind loopback port BEFORE touching daemon.token or spawning background
+pub async fn run_daemon(
+    bind_ip: IpAddr,
+    port: u16,
+    config_path: PathBuf,
+    state_dir: PathBuf,
+) -> Result<(), String> {
+    // Bind port BEFORE touching daemon.token or spawning background
     // watchers so a duplicate invocation can never clobber a live daemon's token.
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let addr = SocketAddr::new(bind_ip, port);
     let listener = match TcpListener::bind(addr).await {
         Ok(l) => l,
         Err(e) if e.kind() == ErrorKind::AddrInUse => {
@@ -139,14 +183,18 @@ pub async fn run_daemon(port: u16, config_path: PathBuf, state_dir: PathBuf) -> 
     let docker: Arc<dyn DockerRunner> = Arc::new(CliDockerRunner);
     let events = EventBus::new(256);
 
-    let state = Arc::new(AppState::new(
-        port,
-        token.clone(),
-        config_path.clone(),
-        initial_cfg,
-        docker,
-        events,
-    ));
+    let state = Arc::new(
+        AppState::new(
+            port,
+            token.clone(),
+            config_path.clone(),
+            state_dir.clone(),
+            initial_cfg,
+            docker,
+            events,
+        )
+        .with_bind_ip(bind_ip),
+    );
 
     spawn_background_watchers(state.clone());
 
@@ -161,10 +209,13 @@ pub async fn run_daemon(port: u16, config_path: PathBuf, state_dir: PathBuf) -> 
         config_path.display(),
     );
 
-    let serve_result = axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal(shutdown_notify))
-        .await
-        .map_err(|e| format!("daemon server error: {e}"));
+    let serve_result = axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal(shutdown_notify))
+    .await
+    .map_err(|e| format!("daemon server error: {e}"));
 
     remove_owned_token_file(&token_path, &token);
     serve_result
@@ -261,6 +312,38 @@ fn spawn_background_watchers(state: Arc<AppState>) {
     });
 
     tokio::spawn(library::watch(state.clone()));
+
+    // Keep synced request history updated on media.ready even when all clients are closed.
+    let profile_state = state.clone();
+    tokio::spawn(async move {
+        let mut rx = profile_state.events.subscribe();
+        loop {
+            match rx.recv().await {
+                Ok(WsEvent::MediaReady {
+                    media_type,
+                    tmdb_id,
+                    title,
+                    ..
+                }) => {
+                    if let Ok(updated_users) = profile_state
+                        .profiles
+                        .record_completion_across_profiles(&title, media_type, tmdb_id)
+                        .await
+                    {
+                        for user_id in updated_users {
+                            profile_state.events.publish(WsEvent::ProfileChanged {
+                                user_id,
+                                scope: "history".to_string(),
+                            });
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
 
     // Stack container health watcher — only query Docker when at least one
     // WebSocket client is connected so socket-activated docker.service stays
@@ -370,11 +453,13 @@ mod tests {
     fn test_app() -> Router {
         let dir = tempdir().unwrap();
         let cfg_path = dir.path().join("config.toml");
+        let state_dir = dir.path().join("state");
         std::mem::forget(dir);
         let state = Arc::new(AppState::new(
             47821,
             "test-secret-token".to_string(),
             cfg_path,
+            state_dir,
             None,
             Arc::new(FakeDocker),
             EventBus::new(32),
@@ -404,6 +489,7 @@ mod tests {
             47821,
             "test-token".into(),
             dir.path().join("config.toml"),
+            dir.path().join("state"),
             Some(cfg.clone()),
             Arc::new(FakeDocker),
             EventBus::default(),
@@ -662,9 +748,14 @@ mod tests {
             let _ = axum::serve(occupied, app).await;
         });
 
-        let err = run_daemon(port, cfg_path, state_dir)
-            .await
-            .expect_err("second daemon on occupied port must fail");
+        let err = run_daemon(
+            IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            port,
+            cfg_path,
+            state_dir,
+        )
+        .await
+        .expect_err("second daemon on occupied port must fail");
         assert!(
             err.contains("already running"),
             "expected friendly already-running message, got: {err}"
@@ -738,6 +829,7 @@ mod tests {
             47821,
             "secret-token".to_string(),
             cfg_path,
+            dir.path().join("state"),
             None,
             Arc::new(CountingDocker(docker_calls.clone())),
             EventBus::new(16),
@@ -821,5 +913,534 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(1), notified)
             .await
             .expect("shutdown notify should fire");
+    }
+
+    #[tokio::test]
+    async fn remote_cinema_auth_enforces_tiers_admin_gating_proxy_urls_and_profile_sync() {
+        use assemblrr_core::services::{
+            JellyfinAuthSession, JellyfinClient, JellyfinItemDetail, JellyfinLibraryItem,
+            JellyfinMediaStream, JellyfinPlaybackReport, JellyfinUserInfo,
+        };
+        use assemblrr_protocol::{
+            LoginResponse, MediaSegment, PlaybackInfoResponse, RequestHistoryResponse,
+            SavedTitlesResponse,
+        };
+        use axum::extract::ConnectInfo;
+        use serde_json::json;
+
+        struct MockRemoteJf;
+
+        #[async_trait]
+        impl JellyfinClient for MockRemoteJf {
+            fn base_url(&self) -> &str {
+                "http://127.0.0.1:8096"
+            }
+            async fn authenticate_by_name(
+                &self,
+                username: &str,
+                password: &str,
+            ) -> CoreResult<JellyfinAuthSession> {
+                match (username, password) {
+                    ("admin", "pw") => Ok(JellyfinAuthSession {
+                        access_token: "jf-admin-tok".into(),
+                        user_id: "uid-admin".into(),
+                        username: "admin".into(),
+                        server_id: "srv-1".into(),
+                        is_admin: true,
+                    }),
+                    ("guest", "pw") => Ok(JellyfinAuthSession {
+                        access_token: "jf-guest-tok".into(),
+                        user_id: "uid-guest".into(),
+                        username: "guest".into(),
+                        server_id: "srv-1".into(),
+                        is_admin: false,
+                    }),
+                    _ => Err(assemblrr_core::CoreError::Unauthorized("bad creds".into())),
+                }
+            }
+            async fn get_current_user(&self, token: &str) -> CoreResult<JellyfinUserInfo> {
+                match token {
+                    "jf-admin-tok" => Ok(JellyfinUserInfo {
+                        user_id: "uid-admin".into(),
+                        username: "admin".into(),
+                        is_admin: true,
+                    }),
+                    "jf-guest-tok" => Ok(JellyfinUserInfo {
+                        user_id: "uid-guest".into(),
+                        username: "guest".into(),
+                        is_admin: false,
+                    }),
+                    _ => Err(assemblrr_core::CoreError::Unauthorized("invalid".into())),
+                }
+            }
+            async fn resume_items(&self, _: &str, _: &str) -> CoreResult<Vec<JellyfinLibraryItem>> {
+                Ok(vec![])
+            }
+            async fn next_up_items(&self, _: &str, _: &str) -> CoreResult<Vec<JellyfinLibraryItem>> {
+                Ok(vec![])
+            }
+            async fn list_movies(&self, _: &str) -> CoreResult<Vec<JellyfinLibraryItem>> {
+                Ok(vec![])
+            }
+            async fn list_series(&self, _: &str) -> CoreResult<Vec<JellyfinLibraryItem>> {
+                Ok(vec![])
+            }
+            async fn list_series_episodes(
+                &self,
+                _: &str,
+                _: Option<&str>,
+                _: &str,
+            ) -> CoreResult<Vec<JellyfinLibraryItem>> {
+                Ok(vec![])
+            }
+            async fn get_item_detail(
+                &self,
+                item_id: &str,
+                _: Option<&str>,
+                _: &str,
+            ) -> CoreResult<JellyfinItemDetail> {
+                Ok(JellyfinItemDetail {
+                    id: item_id.into(),
+                    media_source_id: "src-99".into(),
+                    name: "Dune".into(),
+                    series_name: None,
+                    series_id: None,
+                    season_number: None,
+                    episode_number: None,
+                    position_ticks: 0,
+                    runtime_ticks: 90_000_000_000,
+                    streams: vec![JellyfinMediaStream {
+                        index: 1,
+                        stream_type: "Audio".into(),
+                        codec: Some("eac3".into()),
+                        language: Some("eng".into()),
+                        display_title: "English 5.1".into(),
+                        is_default: true,
+                        is_forced: false,
+                        is_external: false,
+                        channels: Some(6),
+                    }],
+                    chapters: vec![],
+                    trickplay: None,
+                })
+            }
+            async fn get_media_segments(
+                &self,
+                _: &str,
+                _: &str,
+            ) -> CoreResult<Vec<MediaSegment>> {
+                Ok(vec![])
+            }
+            async fn report_playback(&self, _: &str, _: &JellyfinPlaybackReport) -> CoreResult<()> {
+                Ok(())
+            }
+            async fn trigger_library_refresh_safe(&self, _: &str) -> CoreResult<bool> {
+                Ok(true)
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let state = Arc::new(AppState::new(
+            47821,
+            "local-secret-token".into(),
+            dir.path().join("config.toml"),
+            dir.path().join("state"),
+            None,
+            Arc::new(FakeDocker),
+            EventBus::new(32),
+        ));
+        state.clients.write().await.jellyfin = Arc::new(MockRemoteJf);
+        let app = build_router(state.clone());
+        let lan_peer: SocketAddr = "192.168.1.50:55555".parse().unwrap();
+
+        // 1. Local admin routes reject non-loopback peers even with the valid daemon token.
+        let mut req = Request::get("/v1/setup/schema")
+            .header(header::AUTHORIZATION, "Bearer local-secret-token")
+            .body(Body::empty())
+            .unwrap();
+        req.extensions_mut().insert(ConnectInfo(lan_peer));
+        assert_eq!(app.clone().oneshot(req).await.unwrap().status(), StatusCode::FORBIDDEN);
+
+        // 2. Remote peer can log in via /v1/auth/login without daemon.token and receives proxied jellyfin_url.
+        let mut login_req = Request::post("/v1/auth/login")
+            .header(header::HOST, "192.168.1.10:47821")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"username":"guest","password":"pw"}"#))
+            .unwrap();
+        login_req.extensions_mut().insert(ConnectInfo(lan_peer));
+        let login_resp = app.clone().oneshot(login_req).await.unwrap();
+        assert_eq!(login_resp.status(), StatusCode::OK);
+        let login_body: LoginResponse = serde_json::from_slice(
+            &axum::body::to_bytes(login_resp.into_body(), 8192).await.unwrap(),
+        )
+        .unwrap();
+        assert!(!login_body.is_admin);
+        assert_eq!(
+            login_body.jellyfin_url,
+            "http://192.168.1.10:47821/v1/media/jellyfin"
+        );
+
+        // 3. Remote guest can fetch playback info with rewritten proxy URLs + HLS bitrate cap.
+        let mut pb_req = Request::get("/v1/playback/jf-movie-1?max_bitrate=8000000")
+            .header(header::HOST, "192.168.1.10:47821")
+            .header(header::AUTHORIZATION, "Bearer jf-guest-tok")
+            .body(Body::empty())
+            .unwrap();
+        pb_req.extensions_mut().insert(ConnectInfo(lan_peer));
+        let pb_resp = app.clone().oneshot(pb_req).await.unwrap();
+        assert_eq!(pb_resp.status(), StatusCode::OK);
+        let pb: PlaybackInfoResponse = serde_json::from_slice(
+            &axum::body::to_bytes(pb_resp.into_body(), 16384).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            pb.stream_url,
+            "http://192.168.1.10:47821/v1/media/jellyfin/Videos/jf-movie-1/stream?static=true"
+        );
+        let hls = pb.hls_stream_url.as_deref().unwrap();
+        assert!(hls.starts_with("http://192.168.1.10:47821/v1/media/jellyfin/Videos/jf-movie-1/master.m3u8?"));
+        assert!(hls.contains("maxStreamingBitrate=8000000"));
+
+        // 4. Non-admin guest is blocked from admin cinema endpoints; admin succeeds.
+        let mut guest_del = Request::delete("/v1/library/movie/603")
+            .header(header::AUTHORIZATION, "Bearer jf-guest-tok")
+            .body(Body::empty())
+            .unwrap();
+        guest_del.extensions_mut().insert(ConnectInfo(lan_peer));
+        assert_eq!(
+            app.clone().oneshot(guest_del).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+
+        let mut guest_limits = Request::get("/v1/downloads/limits")
+            .header(header::AUTHORIZATION, "Bearer jf-guest-tok")
+            .body(Body::empty())
+            .unwrap();
+        guest_limits.extensions_mut().insert(ConnectInfo(lan_peer));
+        assert_eq!(
+            app.clone().oneshot(guest_limits).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+
+        // Admin passes Cinema Admin auth and reaches the handler (428 because qBit is unconfigured in mock).
+        let mut admin_limits = Request::get("/v1/downloads/limits")
+            .header(header::AUTHORIZATION, "Bearer jf-admin-tok")
+            .body(Body::empty())
+            .unwrap();
+        admin_limits.extensions_mut().insert(ConnectInfo(lan_peer));
+        assert_eq!(
+            app.clone().oneshot(admin_limits).await.unwrap().status(),
+            StatusCode::PRECONDITION_REQUIRED
+        );
+
+        // 5. Profile sync endpoints isolate per verified Jellyfin user_id (ignoring spoofed headers).
+        let mut save_req = Request::put("/v1/profile/saved")
+            .header(header::AUTHORIZATION, "Bearer jf-guest-tok")
+            .header("x-jellyfin-user-id", "uid-admin")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "media_type": "movie",
+                    "tmdb_id": 438631,
+                    "title": "Dune",
+                    "year": 2021
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        save_req.extensions_mut().insert(ConnectInfo(lan_peer));
+        let save_resp = app.clone().oneshot(save_req).await.unwrap();
+        assert_eq!(save_resp.status(), StatusCode::OK);
+        let saved: SavedTitlesResponse = serde_json::from_slice(
+            &axum::body::to_bytes(save_resp.into_body(), 8192).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(saved.items.len(), 1);
+        assert!(state.profiles.list_saved("uid-admin").await.unwrap().is_empty());
+        assert_eq!(state.profiles.list_saved("uid-guest").await.unwrap().len(), 1);
+
+        let mut hist_req = Request::post("/v1/profile/history")
+            .header(header::AUTHORIZATION, "Bearer jf-guest-tok")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "title": "Dune",
+                    "media_type": "movie",
+                    "tmdb_id": 438631,
+                    "status": "requested"
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        hist_req.extensions_mut().insert(ConnectInfo(lan_peer));
+        let hist_resp = app.clone().oneshot(hist_req).await.unwrap();
+        assert_eq!(hist_resp.status(), StatusCode::OK);
+        let hist: RequestHistoryResponse = serde_json::from_slice(
+            &axum::body::to_bytes(hist_resp.into_body(), 8192).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(hist.entries.len(), 1);
+        assert_eq!(hist.entries[0].tmdb_id, 438631);
+
+        // 6. Media proxy blocks unauthenticated streams and invalid paths.
+        assert_eq!(
+            app.clone()
+                .oneshot(
+                    Request::get("/v1/media/jellyfin/Videos/jf-movie-1/stream")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            app.oneshot(
+                Request::get("/v1/media/jellyfin/System/Info")
+                    .header(header::AUTHORIZATION, "Bearer jf-admin-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    #[tokio::test]
+    async fn daemon_info_tracks_connected_clients_and_stays_local_admin_only() {
+        use assemblrr_protocol::DaemonInfoResponse;
+        use axum::extract::ConnectInfo;
+
+        let dir = tempdir().unwrap();
+        let state = Arc::new(
+            AppState::new(
+                47821,
+                "local-secret-token".into(),
+                dir.path().join("config.toml"),
+                dir.path().join("state"),
+                None,
+                Arc::new(FakeDocker),
+                EventBus::new(32),
+            )
+            .with_bind_ip(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)),
+        );
+        let app = build_router(state.clone());
+
+        // Remote peer must be rejected with 403 even with valid token
+        let mut remote_req = Request::get("/v1/daemon/info")
+            .header(header::AUTHORIZATION, "Bearer local-secret-token")
+            .body(Body::empty())
+            .unwrap();
+        remote_req
+            .extensions_mut()
+            .insert(ConnectInfo("192.168.1.99:50000".parse::<SocketAddr>().unwrap()));
+        assert_eq!(
+            app.clone().oneshot(remote_req).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+
+        let mut events = state.events.subscribe();
+
+        // Register a live WS client + a remote streaming HTTP client
+        let ws_guard = state.register_ws_client(
+            "Local Admin".into(),
+            "local_admin".into(),
+            "TUI".into(),
+            "127.0.0.1".into(),
+            true,
+        );
+        let ev = events.recv().await.unwrap();
+        assert!(ev.is_admin_only());
+        match ev {
+            WsEvent::ClientsChanged { clients } => {
+                assert_eq!(clients.len(), 1);
+                assert_eq!(clients[0].client, "TUI");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        state.record_http_client(
+            "soulis".into(),
+            "user".into(),
+            "Naelu Android".into(),
+            "192.168.1.42".into(),
+            false,
+            "stream",
+        );
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::get("/v1/daemon/info")
+                    .header(header::AUTHORIZATION, "Bearer local-secret-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let info: DaemonInfoResponse = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), 16384).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(info.bind_addr, "0.0.0.0");
+        assert_eq!(info.daemon_port, 47821);
+        assert_eq!(info.clients.len(), 2);
+        assert!(info.clients.iter().any(|c| c.user == "Local Admin" && c.client == "TUI"));
+        assert!(info
+            .clients
+            .iter()
+            .any(|c| c.user == "soulis" && c.client == "Naelu Android" && c.transport == "stream"));
+
+        // Dropping the WS guard removes the WS client and broadcasts ClientsChanged
+        drop(ws_guard);
+        let remaining = state.connected_clients_snapshot();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].user, "soulis");
+    }
+
+    #[tokio::test]
+    async fn login_assigns_distinct_device_ids_per_session_and_honors_explicit_device_id() {
+        use assemblrr_core::services::{
+            JellyfinAuthSession, JellyfinClient, JellyfinItemDetail, JellyfinLibraryItem,
+            JellyfinPlaybackReport,
+        };
+        use assemblrr_protocol::MediaSegment;
+        use std::sync::Mutex;
+
+        struct RecordingJf {
+            devices: Mutex<Vec<(Option<String>, Option<String>)>>,
+        }
+
+        #[async_trait]
+        impl JellyfinClient for RecordingJf {
+            fn base_url(&self) -> &str {
+                "http://127.0.0.1:8096"
+            }
+            async fn authenticate_by_name(
+                &self,
+                username: &str,
+                _: &str,
+            ) -> CoreResult<JellyfinAuthSession> {
+                Ok(JellyfinAuthSession {
+                    access_token: "tok".into(),
+                    user_id: "uid".into(),
+                    username: username.into(),
+                    server_id: "srv".into(),
+                    is_admin: true,
+                })
+            }
+            async fn authenticate_by_name_with_device(
+                &self,
+                username: &str,
+                _: &str,
+                device_id: Option<&str>,
+                device_name: Option<&str>,
+            ) -> CoreResult<JellyfinAuthSession> {
+                self.devices.lock().unwrap().push((
+                    device_id.map(ToOwned::to_owned),
+                    device_name.map(ToOwned::to_owned),
+                ));
+                Ok(JellyfinAuthSession {
+                    access_token: format!("tok-{}", device_id.unwrap_or("default")),
+                    user_id: "uid".into(),
+                    username: username.into(),
+                    server_id: "srv".into(),
+                    is_admin: true,
+                })
+            }
+            async fn resume_items(&self, _: &str, _: &str) -> CoreResult<Vec<JellyfinLibraryItem>> {
+                Ok(vec![])
+            }
+            async fn next_up_items(&self, _: &str, _: &str) -> CoreResult<Vec<JellyfinLibraryItem>> {
+                Ok(vec![])
+            }
+            async fn list_movies(&self, _: &str) -> CoreResult<Vec<JellyfinLibraryItem>> {
+                Ok(vec![])
+            }
+            async fn list_series(&self, _: &str) -> CoreResult<Vec<JellyfinLibraryItem>> {
+                Ok(vec![])
+            }
+            async fn list_series_episodes(
+                &self,
+                _: &str,
+                _: Option<&str>,
+                _: &str,
+            ) -> CoreResult<Vec<JellyfinLibraryItem>> {
+                Ok(vec![])
+            }
+            async fn get_item_detail(
+                &self,
+                _: &str,
+                _: Option<&str>,
+                _: &str,
+            ) -> CoreResult<JellyfinItemDetail> {
+                unreachable!()
+            }
+            async fn get_media_segments(&self, _: &str, _: &str) -> CoreResult<Vec<MediaSegment>> {
+                Ok(vec![])
+            }
+            async fn report_playback(&self, _: &str, _: &JellyfinPlaybackReport) -> CoreResult<()> {
+                Ok(())
+            }
+            async fn trigger_library_refresh_safe(&self, _: &str) -> CoreResult<bool> {
+                Ok(true)
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let jf = Arc::new(RecordingJf {
+            devices: Mutex::new(Vec::new()),
+        });
+        let state = Arc::new(AppState::new(
+            47821,
+            "local-secret-token".into(),
+            dir.path().join("config.toml"),
+            dir.path().join("state"),
+            None,
+            Arc::new(FakeDocker),
+            EventBus::new(16),
+        ));
+        state.clients.write().await.jellyfin = jf.clone();
+        let app = build_router(state);
+
+        // Two logins without device_id get distinct generated DeviceIds
+        for _ in 0..2 {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::post("/v1/auth/login")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(r#"{"username":"soulis","password":"pw"}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+        }
+
+        // Explicit device_id and device_name are preserved
+        let resp = app
+            .oneshot(
+                Request::post("/v1/auth/login")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"username":"soulis","password":"pw","device_id":"naelu-desktop-1","device_name":"Naelu Desktop"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let recorded = jf.devices.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 3);
+        assert!(recorded[0].0.is_some() && recorded[1].0.is_some());
+        assert_ne!(recorded[0].0, recorded[1].0);
+        assert_eq!(recorded[2].0.as_deref(), Some("naelu-desktop-1"));
+        assert_eq!(recorded[2].1.as_deref(), Some("Naelu Desktop"));
     }
 }

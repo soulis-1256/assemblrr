@@ -1,4 +1,4 @@
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
@@ -262,18 +262,25 @@ pub fn daemon_service_installed() -> bool {
     }
 }
 
-pub async fn cmd_daemon_start(port: u16, config: &Path, state_dir: &Path) -> Result<(), String> {
+pub async fn cmd_daemon_start(
+    bind: IpAddr,
+    port: u16,
+    config: &Path,
+    state_dir: &Path,
+) -> Result<(), String> {
     let client = loopback_client(Duration::from_secs(3))?;
     if listening(port).await? {
         probe(&client, port, state_dir).await?;
-        println!("assemblrr daemon is already running on 127.0.0.1:{port}");
+        println!("assemblrr daemon is already running on {bind}:{port}");
         return Ok(());
     }
 
     let exe = std::env::current_exe().map_err(|e| format!("Cannot locate assemblrr: {e}"))?;
     let mut command = tokio::process::Command::new(exe);
     command
-        .args(["daemon", "run", "--port"])
+        .args(["daemon", "run", "--bind"])
+        .arg(bind.to_string())
+        .arg("--port")
         .arg(port.to_string())
         .arg("--config")
         .arg(config)
@@ -308,7 +315,7 @@ pub async fn cmd_daemon_start(port: u16, config: &Path, state_dir: &Path) -> Res
     .await;
     match ready {
         Ok(Ok(())) => {
-            println!("assemblrr daemon started on http://127.0.0.1:{port}");
+            println!("assemblrr daemon started on http://{bind}:{port}");
             Ok(())
         }
         Ok(Err(err)) => Err(err),

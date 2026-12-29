@@ -3,8 +3,8 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use assemblrr_protocol::{
-    ApplySetupResponse, CancelRequestResponse, DownloadItem, DownloadsResponse, HealthResponse,
-    IndexerEntry, IndexersResponse, PendingRequestsResponse, RetrySearchResponse,
+    ApplySetupResponse, CancelRequestResponse, DaemonInfoResponse, DownloadItem, DownloadsResponse,
+    HealthResponse, IndexerEntry, IndexersResponse, PendingRequestsResponse, RetrySearchResponse,
     ServiceLogsResponse, SetupRecovery, SetupSchemaResponse, SetupStatus, StackActionResponse,
     StackStatusResponse, SubtitleProviderEntry, SubtitleProvidersResponse, TransferLimits,
     UpdateIndexersResponse, UpdateSubtitleProvidersResponse, VerifyStepResponse, WsEvent,
@@ -41,6 +41,16 @@ impl Tab {
             Tab::Sources => "Sources",
             Tab::Activity => "Activity",
             Tab::Daemon => "Daemon",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Tab::Stack => "Stk",
+            Tab::Settings => "Cfg",
+            Tab::Sources => "Src",
+            Tab::Activity => "Act",
+            Tab::Daemon => "Dmn",
         }
     }
 
@@ -284,6 +294,7 @@ pub struct ConfirmAction {
 #[derive(Debug)]
 pub enum AppMsg {
     HealthLoaded(Result<HealthResponse, String>),
+    DaemonInfoLoaded(Result<DaemonInfoResponse, String>),
     SetupStatusLoaded(Result<SetupStatus, String>),
     BrowserOpened(Result<(), String>),
     SchemaLoaded {
@@ -336,6 +347,13 @@ pub struct App {
     pub tick: u64,
     pub ws_connected: bool,
     pub health: Option<HealthResponse>,
+    pub daemon_info: Option<DaemonInfoResponse>,
+    pub daemon_info_unsupported: bool,
+    pub daemon_clients_selected: usize,
+    pub show_ssh_modal: bool,
+    pub ssh_modal_scroll: u16,
+    pub ssh_modal_max_scroll: Cell<u16>,
+    pub pending_clipboard: Option<String>,
     pub mode: Mode,
     pub tab: Tab,
     pub busy_label: Option<String>,
@@ -385,6 +403,13 @@ impl App {
             tick: 0,
             ws_connected: false,
             health: Some(initial_health),
+            daemon_info: None,
+            daemon_info_unsupported: false,
+            daemon_clients_selected: 0,
+            show_ssh_modal: false,
+            ssh_modal_scroll: 0,
+            ssh_modal_max_scroll: Cell::new(0),
+            pending_clipboard: None,
             mode,
             tab: Tab::Stack,
             busy_label: None,
@@ -416,6 +441,7 @@ impl App {
 
     pub fn bootstrap(&mut self) {
         self.fetch_setup_status();
+        self.fetch_daemon_info();
         match self.mode {
             Mode::SetupWizard => {
                 self.fetch_schema(true, None);
@@ -434,6 +460,14 @@ impl App {
             if self.tick >= t.expires_at_tick {
                 self.toast = None;
             }
+        }
+        // Keep uptime, session durations, and recent HTTP clients fresh while viewing Daemon.
+        if matches!(self.mode, Mode::Dashboard)
+            && self.tab == Tab::Daemon
+            && !self.daemon_info_unsupported
+            && self.tick.is_multiple_of(80)
+        {
+            self.fetch_daemon_info();
         }
     }
 
@@ -543,6 +577,13 @@ impl App {
         self.spawn(async move { AppMsg::HealthLoaded(client.health(false).await) });
     }
 
+    fn fetch_daemon_info(&self) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        self.spawn(async move { AppMsg::DaemonInfoLoaded(client.daemon_info().await) });
+    }
+
     fn fetch_setup_status(&self) {
         let Some(client) = self.client.clone() else {
             return;
@@ -647,7 +688,7 @@ impl App {
         };
         if std::env::var_os("SSH_CONNECTION").is_some() || std::env::var_os("SSH_TTY").is_some() {
             self.show_toast(
-                format!("Forward ports via 5:Daemon, then open {url} locally"),
+                format!("Over SSH: open 5:Daemon and press 't' for SSH tunnel, then open {url}"),
                 ToastLevel::Info,
             );
             return;
@@ -847,6 +888,18 @@ impl App {
                 self.health = Some(h);
             }
             AppMsg::HealthLoaded(Err(_)) => {}
+            AppMsg::DaemonInfoLoaded(Ok(info)) => {
+                self.daemon_info_unsupported = false;
+                if !info.clients.is_empty() && self.daemon_clients_selected >= info.clients.len() {
+                    self.daemon_clients_selected = info.clients.len() - 1;
+                }
+                self.daemon_info = Some(info);
+            }
+            AppMsg::DaemonInfoLoaded(Err(err)) => {
+                if err.contains("404") {
+                    self.daemon_info_unsupported = true;
+                }
+            }
             AppMsg::SetupStatusLoaded(Ok(st)) => {
                 self.setup_recovery = st.pending.clone();
                 if st.running {
@@ -1224,6 +1277,7 @@ impl App {
             AppMsg::Ws(WsConnectionEvent::Connected) => {
                 self.ws_connected = true;
                 self.fetch_setup_status();
+                self.fetch_daemon_info();
                 if matches!(self.mode, Mode::Dashboard) {
                     self.fetch_stack_status();
                 }
@@ -1350,6 +1404,19 @@ impl App {
                     self.fetch_activity();
                 }
             }
+            WsEvent::ClientsChanged { clients } => {
+                self.daemon_info_unsupported = false;
+                if let Some(info) = self.daemon_info.as_mut() {
+                    info.clients = clients;
+                    if !info.clients.is_empty()
+                        && self.daemon_clients_selected >= info.clients.len()
+                    {
+                        self.daemon_clients_selected = info.clients.len() - 1;
+                    }
+                } else {
+                    self.fetch_daemon_info();
+                }
+            }
             WsEvent::DownloadProgress { downloads } => {
                 self.activity.downloads_error = None;
                 self.activity.downloads = downloads;
@@ -1365,6 +1432,7 @@ impl App {
                     self.fetch_activity();
                 }
             }
+            WsEvent::ProfileChanged { .. } => {}
         }
     }
 
@@ -1384,6 +1452,35 @@ impl App {
                 KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q')
             ) {
                 self.show_help = false;
+            }
+            return;
+        }
+
+        if self.show_ssh_modal {
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('t') | KeyCode::Char('q') => {
+                    self.show_ssh_modal = false;
+                }
+                KeyCode::Char('c') | KeyCode::Enter => {
+                    let cmd = crate::tui::ui::system::build_ssh_tunnel_command(self);
+                    self.pending_clipboard = Some(cmd);
+                    self.show_toast("Copied SSH tunnel command to clipboard", ToastLevel::Info);
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    let max = self.ssh_modal_max_scroll.get();
+                    self.ssh_modal_scroll = self.ssh_modal_scroll.saturating_add(1).min(max);
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.ssh_modal_scroll = self.ssh_modal_scroll.saturating_sub(1);
+                }
+                KeyCode::PageDown => {
+                    let max = self.ssh_modal_max_scroll.get();
+                    self.ssh_modal_scroll = self.ssh_modal_scroll.saturating_add(6).min(max);
+                }
+                KeyCode::PageUp => {
+                    self.ssh_modal_scroll = self.ssh_modal_scroll.saturating_sub(6);
+                }
+                _ => {}
             }
             return;
         }
@@ -1826,6 +1923,7 @@ impl App {
             Tab::Daemon => {
                 self.daemon_service_installed = cli::daemon_service_installed();
                 self.fetch_health();
+                self.fetch_daemon_info();
             }
         }
     }
@@ -2376,6 +2474,31 @@ impl App {
 
     fn handle_daemon_key(&mut self, key: KeyEvent) {
         match key.code {
+            KeyCode::Down | KeyCode::Char('j') => {
+                if let Some(info) = &self.daemon_info {
+                    if !info.clients.is_empty() {
+                        self.daemon_clients_selected =
+                            (self.daemon_clients_selected + 1) % info.clients.len();
+                    }
+                }
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                if let Some(info) = &self.daemon_info {
+                    if !info.clients.is_empty() {
+                        let len = info.clients.len();
+                        self.daemon_clients_selected = (self.daemon_clients_selected + len - 1) % len;
+                    }
+                }
+            }
+            KeyCode::Char('t') => {
+                self.show_ssh_modal = true;
+                self.ssh_modal_scroll = 0;
+            }
+            KeyCode::Char('c') => {
+                let cmd = crate::tui::ui::system::build_ssh_tunnel_command(self);
+                self.pending_clipboard = Some(cmd);
+                self.show_toast("Copied SSH tunnel command to clipboard", ToastLevel::Info);
+            }
             KeyCode::Char('i') if !self.daemon_service_installed && self.busy_label.is_none() => {
                 let port = self.port;
                 let state_dir = self
@@ -2414,7 +2537,9 @@ impl App {
             }
             KeyCode::Char('R') => {
                 self.daemon_service_installed = cli::daemon_service_installed();
+                self.daemon_info_unsupported = false;
                 self.fetch_health();
+                self.fetch_daemon_info();
                 self.fetch_stack_status();
                 self.show_toast("Refreshed daemon info", ToastLevel::Info);
             }
@@ -2873,5 +2998,204 @@ mod tests {
         let cmd = crate::tui::ui::system::build_ssh_tunnel_command(&app);
         assert!(cmd.contains("-L 8096:127.0.0.1:8096"));
         assert!(cmd.contains("-L 5055:127.0.0.1:5055"));
+    }
+
+    fn buffer_rows(buf: &ratatui::buffer::Buffer) -> Vec<String> {
+        let w = usize::from(buf.area.width);
+        let h = usize::from(buf.area.height);
+        (0..h)
+            .map(|y| {
+                buf.content[y * w..(y + 1) * w]
+                    .iter()
+                    .map(|c| c.symbol())
+                    .collect::<String>()
+            })
+            .collect()
+    }
+
+    fn realistic_11_service_stack() -> StackStatusResponse {
+        StackStatusResponse {
+            installed: true,
+            docker_available: true,
+            ready_count: 11,
+            total_count: 11,
+            services: vec![
+                ("jellyfin", "Jellyfin", Some("http://127.0.0.1:8096")),
+                ("seerr", "Seerr", Some("http://127.0.0.1:5055")),
+                ("radarr", "Radarr", Some("http://127.0.0.1:7878")),
+                ("sonarr", "Sonarr", Some("http://127.0.0.1:8989")),
+                ("prowlarr", "Prowlarr", Some("http://127.0.0.1:9696")),
+                ("bazarr", "Bazarr", Some("http://127.0.0.1:6768")),
+                ("qbittorrent", "qBittorrent", Some("http://127.0.0.1:8081")),
+                ("recyclarr", "Recyclarr", None),
+                ("gluetun", "Gluetun (VPN)", None),
+                ("deunhealth", "Deunhealth", None),
+                ("byparr", "Byparr", None),
+            ]
+            .into_iter()
+            .map(|(id, name, url)| ServiceStatus {
+                id: id.into(),
+                name: name.into(),
+                state: "healthy".into(),
+                health: Some("healthy".into()),
+                ready: true,
+                ui_url: url.map(ToOwned::to_owned),
+                detail: None,
+            })
+            .collect(),
+            health_issues: vec![assemblrr_protocol::StackHealthIssue {
+                service: "radarr".into(),
+                severity: "warning".into(),
+                message: "New update is available: v7.1.2.11103".into(),
+            }],
+        }
+    }
+
+    #[test]
+    fn renders_cleanly_on_small_60x29_and_narrow_44x18_terminals() {
+        use assemblrr_protocol::ConnectedClient;
+
+        let mut app = App::new(
+            47821,
+            PathBuf::from("/home/soulis/.config/assemblrr/config.toml"),
+            HealthResponse {
+                version: "2.0.0-alpha.1".into(),
+                installed: true,
+                docker_available: true,
+                daemon_port: 47821,
+                install_dir: Some("/home/soulis/naelu".into()),
+                media_dir: Some("/home/soulis/naelu-media".into()),
+            },
+            false,
+            None,
+            None,
+        );
+        app.ws_connected = true;
+        app.daemon_service_installed = true;
+        app.stack_status = Some(realistic_11_service_stack());
+        app.settings_form = Some(SchemaForm::from_schema(sample_schema(true), true, None));
+        app.daemon_info = Some(DaemonInfoResponse {
+            version: "2.0.0-alpha.1".into(),
+            bind_addr: "0.0.0.0".into(),
+            daemon_port: 47821,
+            lan_addresses: vec!["192.168.1.15".into(), "100.64.0.12".into()],
+            uptime_secs: 5420,
+            clients: vec![
+                ConnectedClient {
+                    id: 1,
+                    user: "Local Admin".into(),
+                    role: "local_admin".into(),
+                    client: "TUI".into(),
+                    peer_ip: "127.0.0.1".into(),
+                    is_local: true,
+                    connected_secs: 120,
+                    transport: "ws".into(),
+                },
+                ConnectedClient {
+                    id: 2,
+                    user: "soulis".into(),
+                    role: "user".into(),
+                    client: "Naelu Android".into(),
+                    peer_ip: "192.168.1.42".into(),
+                    is_local: false,
+                    connected_secs: 45,
+                    transport: "stream".into(),
+                },
+            ],
+        });
+
+        // 1. Exact small terminal size from screenshots: 60x29
+        let dump = std::env::var_os("ASSEMBLRR_DUMP_TUI").is_some();
+        let mut term = Terminal::new(TestBackend::new(60, 29)).unwrap();
+
+        // Stack tab
+        app.tab = Tab::Stack;
+        let frame = term.draw(|f| crate::tui::ui::draw(f, &app)).unwrap();
+        let rows = buffer_rows(frame.buffer);
+        let screen = rows.join("\n");
+        if dump {
+            println!("=== STACK 60x29 ===\n{screen}\n");
+        }
+        let header_row = &rows[1];
+        assert!(header_row.contains("4:Activity"), "header clipped: {header_row}");
+        assert!(header_row.contains("5:Daemon"), "Daemon tab hidden: {header_row}");
+        assert!(!header_row.contains("Activw:"), "header collided: {header_row}");
+        assert!(screen.contains("qBittorrent"), "qBittorrent truncated:\n{screen}");
+        assert!(screen.contains("Gluetun (VPN)"), "Gluetun truncated:\n{screen}");
+        assert!(screen.contains("Deunhealth"), "Deunhealth truncated:\n{screen}");
+        assert!(screen.contains("http://127.0.0.1:8096"), "URL mangled:\n{screen}");
+        assert!(screen.contains("http://127.0.0.1:8081"), "qBit URL mangled:\n{screen}");
+        let footer_row = rows.last().unwrap();
+        assert!(footer_row.contains("Quit"), "Quit cut off in footer: {footer_row}");
+        assert!(footer_row.contains("Help"), "Help cut off in footer: {footer_row}");
+
+        // Daemon tab + connected clients + no wrapped mega -L one-liner
+        app.tab = Tab::Daemon;
+        let frame = term.draw(|f| crate::tui::ui::draw(f, &app)).unwrap();
+        let rows = buffer_rows(frame.buffer);
+        let screen = rows.join("\n");
+        if dump {
+            println!("=== DAEMON 60x29 ===\n{screen}\n");
+        }
+        assert!(screen.contains("0.0.0.0:47821"), "missing bind addr:\n{screen}");
+        assert!(screen.contains("192.168.1.15:47821"), "missing LAN URL:\n{screen}");
+        assert!(screen.contains("Connected Clients (2 · 1 remote)"), "missing clients header:\n{screen}");
+        assert!(screen.contains("Local Admin") && screen.contains("TUI"), "missing local client:\n{screen}");
+        assert!(screen.contains("soulis") && screen.contains("Naelu Android"), "missing remote client:\n{screen}");
+        assert!(!screen.contains("-L 8096:127.0.0.1:8096"), "inline -L blob should be in modal:\n{screen}");
+
+        // Press 't' -> SSH Tunnel modal opens cleanly; press 'c' -> copies one-liner
+        app.handle_key(key(KeyCode::Char('t')));
+        assert!(app.show_ssh_modal);
+        let frame = term.draw(|f| crate::tui::ui::draw(f, &app)).unwrap();
+        let modal_screen = buffer_rows(frame.buffer).join("\n");
+        if dump {
+            println!("=== SSH MODAL 60x29 ===\n{modal_screen}\n");
+        }
+        assert!(modal_screen.contains("SSH Port Forwarding"), "{modal_screen}");
+        assert!(modal_screen.contains("-L 8096:127.0.0.1:8096 \\"), "{modal_screen}");
+        app.handle_key(key(KeyCode::Char('c')));
+        let copied = app.pending_clipboard.take().expect("should queue clipboard copy");
+        assert!(copied.starts_with("ssh -L 8096:127.0.0.1:8096"));
+        app.handle_key(key(KeyCode::Esc));
+        assert!(!app.show_ssh_modal);
+
+        // Settings tab at 60x29: values must actually be visible (not pushed off-screen!)
+        app.tab = Tab::Settings;
+        let frame = term.draw(|f| crate::tui::ui::draw(f, &app)).unwrap();
+        let settings_screen = buffer_rows(frame.buffer).join("\n");
+        if dump {
+            println!("=== SETTINGS 60x29 ===\n{settings_screen}\n");
+        }
+        assert!(settings_screen.contains("Category"), "{settings_screen}");
+
+        // Sources + Activity + Help at 60x29
+        for tab in [Tab::Sources, Tab::Activity] {
+            app.tab = tab;
+            let frame = term.draw(|f| crate::tui::ui::draw(f, &app)).unwrap();
+            if dump {
+                println!("=== {:?} 60x29 ===\n{}\n", tab, buffer_rows(frame.buffer).join("\n"));
+            }
+        }
+        app.show_help = true;
+        let frame = term.draw(|f| crate::tui::ui::draw(f, &app)).unwrap();
+        if dump {
+            println!("=== HELP 60x29 ===\n{}\n", buffer_rows(frame.buffer).join("\n"));
+        }
+        app.show_help = false;
+
+        // 2. Ultra-narrow 44x18 and too-small 30x10 must render cleanly without panics
+        let mut narrow = Terminal::new(TestBackend::new(44, 18)).unwrap();
+        for tab in Tab::ALL {
+            app.tab = tab;
+            let frame = narrow.draw(|f| crate::tui::ui::draw(f, &app)).unwrap();
+            let rows = buffer_rows(frame.buffer);
+            assert!(rows[1].contains(tab.label()), "active tab missing on 44x18: {}", rows[1]);
+        }
+
+        let mut tiny = Terminal::new(TestBackend::new(30, 10)).unwrap();
+        let frame = tiny.draw(|f| crate::tui::ui::draw(f, &app)).unwrap();
+        let tiny_screen = buffer_rows(frame.buffer).join("\n");
+        assert!(tiny_screen.contains("Terminal too small"), "{tiny_screen}");
     }
 }

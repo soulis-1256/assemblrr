@@ -4,9 +4,9 @@ use std::time::Duration;
 use assemblrr_core::config::read_trimmed_file;
 use assemblrr_protocol::{
     ApiErrorResponse, ApplySetupRequest, ApplySetupResponse, CancelRequestResponse,
-    DownloadsResponse, HealthResponse, IndexersResponse, PendingRequestsResponse,
-    ResumeSetupRequest, RetrySearchResponse, ServiceLogsResponse, SetupAnswers,
-    SetupSchemaResponse, SetupStatus, StackActionResponse, StackStatusResponse,
+    DaemonInfoResponse, DownloadsResponse, HealthResponse, IndexersResponse,
+    PendingRequestsResponse, ResumeSetupRequest, RetrySearchResponse, ServiceLogsResponse,
+    SetupAnswers, SetupSchemaResponse, SetupStatus, StackActionResponse, StackStatusResponse,
     SubtitleProvidersResponse, TransferLimits, UpdateIndexersRequest, UpdateIndexersResponse,
     UpdateSubtitleProvidersRequest, UpdateSubtitleProvidersResponse, VerifyStepRequest,
     VerifyStepResponse, WsEvent,
@@ -16,8 +16,10 @@ use reqwest::Client;
 use serde::de::DeserializeOwned;
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-use tokio_tungstenite::tungstenite::http::header::{HeaderValue, AUTHORIZATION};
+use tokio_tungstenite::tungstenite::http::header::{HeaderName, HeaderValue, AUTHORIZATION, USER_AGENT};
 use tokio_tungstenite::tungstenite::Message;
+
+const TUI_USER_AGENT: &str = concat!("assemblrr-tui/", env!("CARGO_PKG_VERSION"));
 
 /// Thin HTTP client for communicating with `assemblrr daemon` on `127.0.0.1:<port>`.
 #[derive(Clone)]
@@ -34,6 +36,7 @@ impl DaemonClient {
     pub fn new(port: u16, state_dir: PathBuf, initial_token: String) -> Result<Self, String> {
         let http = Client::builder()
             .no_proxy()
+            .user_agent(TUI_USER_AGENT)
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(3))
             .timeout(Duration::from_secs(30))
@@ -41,6 +44,7 @@ impl DaemonClient {
             .map_err(|e| e.to_string())?;
         let long_http = Client::builder()
             .no_proxy()
+            .user_agent(TUI_USER_AGENT)
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(3))
             .timeout(Duration::from_secs(300))
@@ -112,6 +116,10 @@ impl DaemonClient {
             .await
             .map_err(|e| format!("Daemon unreachable: {e}"))?;
         Self::decode(resp).await
+    }
+
+    pub async fn daemon_info(&self) -> Result<DaemonInfoResponse, String> {
+        self.get("/v1/daemon/info").await
     }
 
     pub async fn setup_schema(&self) -> Result<SetupSchemaResponse, String> {
@@ -323,6 +331,13 @@ pub fn spawn_ws_listener(
                 if let Ok(val) = HeaderValue::from_str(&format!("Bearer {token}")) {
                     req.headers_mut().insert(AUTHORIZATION, val);
                 }
+                if let Ok(val) = HeaderValue::from_str(TUI_USER_AGENT) {
+                    req.headers_mut().insert(USER_AGENT, val);
+                }
+                req.headers_mut().insert(
+                    HeaderName::from_static("x-assemblrr-client"),
+                    HeaderValue::from_static("assemblrr-tui"),
+                );
                 if let Ok((ws_stream, _)) = tokio_tungstenite::connect_async(req).await {
                     connected_once = true;
                     backoff_ms = 500;

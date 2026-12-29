@@ -28,8 +28,6 @@ pub struct Config {
     pub usenet: UsenetConfig,
     #[serde(default)]
     pub endpoints: EndpointsConfig,
-    #[serde(default)]
-    pub tmdb: TmdbConfig,
 }
 
 fn default_schema_version() -> u32 {
@@ -253,13 +251,6 @@ impl Default for EndpointsConfig {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct TmdbConfig {
-    /// Optional user override for the TMDB v4 Read Access Token.
-    #[serde(default)]
-    pub read_access_token: Option<String>,
-}
-
 impl Config {
     pub fn default_config_path() -> PathBuf {
         let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from(".config"));
@@ -354,45 +345,9 @@ impl Config {
         )
     }
 
-    /// Resolves an explicit power-user TMDB Read Access Token override.
-    ///
-    /// By default, discovery uses the local Seerr container so no TMDB key
-    /// ever needs to be bundled. Users can still opt into direct TMDB via
-    /// `tmdb.read_access_token` in `config.toml` or `ASSEMBLRR_TMDB_TOKEN`.
-    pub fn resolve_explicit_tmdb_token(&self) -> Option<String> {
-        if let Some(tok) = self.tmdb.read_access_token.as_deref() {
-            let trimmed = tok.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_string());
-            }
-        }
-        if let Ok(val) = std::env::var("ASSEMBLRR_TMDB_TOKEN") {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_string());
-            }
-        }
-        None
-    }
-
     /// Reads the local Seerr API key from `<install_dir>/config/seerr/settings.json`.
     pub fn read_seerr_api_key(&self) -> Option<String> {
         read_seerr_api_key(&self.paths.install_dir)
-    }
-
-    /// Resolves the TMDB Read Access Token using clean precedence:
-    /// 1. Explicit override in `config.toml`
-    /// 2. `ASSEMBLRR_TMDB_TOKEN` environment variable
-    /// 3. User-only file `secrets/tmdb_token.txt` or `$XDG_CONFIG_HOME/assemblrr/tmdb.token`
-    /// 4. Compile-time bundled read-only default token (`ASSEMBLRR_DEFAULT_TMDB_TOKEN`)
-    pub fn resolve_tmdb_token(&self, config_path: &Path) -> Option<String> {
-        if let Some(tok) = self.tmdb.read_access_token.as_deref() {
-            let trimmed = tok.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_string());
-            }
-        }
-        resolve_tmdb_token_global(Some(&self.secrets_dir()), config_path.parent())
     }
 
     /// Reads an *arr service API key from its container-generated `config.xml`.
@@ -411,44 +366,6 @@ impl Config {
     pub fn read_jellyfin_api_key(&self) -> Option<String> {
         read_trimmed_file(&self.secrets_dir().join("jellyfin_api_key.txt"))
     }
-}
-
-pub fn resolve_tmdb_token_global(
-    secrets_dir: Option<&Path>,
-    config_dir: Option<&Path>,
-) -> Option<String> {
-    if let Ok(val) = std::env::var("ASSEMBLRR_TMDB_TOKEN") {
-        let trimmed = val.trim();
-        if !trimmed.is_empty() {
-            return Some(trimmed.to_string());
-        }
-    }
-    if let Some(sec) = secrets_dir {
-        if let Some(tok) = read_trimmed_file(&sec.join("tmdb_token.txt")) {
-            return Some(tok);
-        }
-    }
-    if let Some(cfg) = config_dir {
-        if let Some(tok) = read_trimmed_file(&cfg.join("tmdb.token")) {
-            return Some(tok);
-        }
-    }
-    if let Some(cfg_base) = dirs::config_dir() {
-        if let Some(tok) = read_trimmed_file(&cfg_base.join("assemblrr").join("tmdb.token")) {
-            return Some(tok);
-        }
-    }
-    if let Some(home) = dirs::home_dir() {
-        if let Some(tok) =
-            read_trimmed_file(&home.join(".config").join("assemblrr").join("tmdb.token"))
-        {
-            return Some(tok);
-        }
-    }
-    option_env!("ASSEMBLRR_DEFAULT_TMDB_TOKEN")
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
 }
 
 pub fn read_seerr_api_key(install_dir: &Path) -> Option<String> {
@@ -606,13 +523,17 @@ mod tests {
             features: FeaturesConfig::default(),
             usenet: UsenetConfig::default(),
             endpoints: EndpointsConfig::default(),
-            tmdb: TmdbConfig::default(),
         };
 
         assert!(cfg.features.seerr_enabled);
         cfg.save(&cfg_path).unwrap();
         let loaded = Config::load(&cfg_path).unwrap().unwrap();
         assert_eq!(loaded, cfg);
+
+        // Legacy config.toml files with an obsolete [tmdb] section must still load cleanly.
+        let legacy_raw = format!("{}\n[tmdb]\nread_access_token = \"legacy\"\n", fs::read_to_string(&cfg_path).unwrap());
+        fs::write(&cfg_path, legacy_raw).unwrap();
+        assert_eq!(Config::load(&cfg_path).unwrap().unwrap(), cfg);
 
         let env_text = cfg.render_compose_env();
         assert!(env_text.contains("PUID=1000"));

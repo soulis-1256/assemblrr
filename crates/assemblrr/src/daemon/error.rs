@@ -32,6 +32,10 @@ impl IntoResponse for DaemonApiError {
                 StatusCode::UNAUTHORIZED,
                 ApiErrorResponse::new("unauthorized", msg),
             ),
+            CoreError::Forbidden(msg) => (
+                StatusCode::FORBIDDEN,
+                ApiErrorResponse::new("forbidden", msg),
+            ),
             CoreError::NotFound(msg) => (
                 StatusCode::NOT_FOUND,
                 ApiErrorResponse::new("not_found", msg),

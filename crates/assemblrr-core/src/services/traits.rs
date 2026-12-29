@@ -105,6 +105,14 @@ pub struct JellyfinAuthSession {
     pub user_id: String,
     pub username: String,
     pub server_id: String,
+    pub is_admin: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JellyfinUserInfo {
+    pub user_id: String,
+    pub username: String,
+    pub is_admin: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -181,6 +189,7 @@ pub struct JellyfinPlaybackReport {
     pub play_session_id: Option<String>,
     pub audio_stream_index: Option<i32>,
     pub subtitle_stream_index: Option<i32>,
+    pub play_method: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -197,6 +206,21 @@ pub trait JellyfinClient: Send + Sync {
         username: &str,
         password: &str,
     ) -> CoreResult<JellyfinAuthSession>;
+    async fn authenticate_by_name_with_device(
+        &self,
+        username: &str,
+        password: &str,
+        device_id: Option<&str>,
+        device_name: Option<&str>,
+    ) -> CoreResult<JellyfinAuthSession> {
+        let _ = (device_id, device_name);
+        self.authenticate_by_name(username, password).await
+    }
+    async fn get_current_user(&self, _token: &str) -> CoreResult<JellyfinUserInfo> {
+        Err(crate::error::CoreError::Unauthorized(
+            "Jellyfin token verification is unavailable".into(),
+        ))
+    }
     async fn resume_items(
         &self,
         user_id: &str,

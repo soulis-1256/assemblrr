@@ -1,7 +1,9 @@
 pub mod auth;
 pub mod catalog;
 pub mod health;
+pub mod media;
 pub mod playback;
+pub mod profile;
 pub mod requests;
 pub mod setup;
 pub mod stack;

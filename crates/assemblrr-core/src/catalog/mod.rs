@@ -8,7 +8,7 @@ use assemblrr_protocol::{
     RequestDiagnostics, SeasonInfo, TvDetailResponse,
 };
 
-use crate::error::CoreResult;
+use crate::error::{CoreError, CoreResult};
 use crate::requests::{
     compute_percent, episode_has_aired, map_qbit_state, parse_eta_seconds,
     queue_record_is_import_blocked, queue_record_is_importing,
@@ -27,6 +27,7 @@ pub struct CatalogEngine {
     radarr: Option<Arc<dyn RadarrClient>>,
     sonarr: Option<Arc<dyn SonarrClient>>,
     qbit: Option<Arc<dyn QbitClient>>,
+    media_base_url: Option<String>,
     /// Session cache of Seerr/TMDB fallback backdrop URLs for Jellyfin library
     /// items that do not have a local backdrop image stored.
     backdrop_cache: tokio::sync::RwLock<HashMap<(MediaType, u64), Option<String>>>,
@@ -59,8 +60,25 @@ impl CatalogEngine {
             radarr,
             sonarr,
             qbit,
+            media_base_url: None,
             backdrop_cache: tokio::sync::RwLock::new(HashMap::new()),
         }
+    }
+
+    /// Overrides the Jellyfin base URL embedded in returned artwork URLs (e.g.
+    /// the daemon's single-port media proxy origin for remote clients).
+    pub fn with_media_base_url(mut self, base_url: impl Into<String>) -> Self {
+        let trimmed = base_url.into().trim_end_matches('/').to_string();
+        if !trimmed.is_empty() {
+            self.media_base_url = Some(trimmed);
+        }
+        self
+    }
+
+    fn media_base_url(&self) -> &str {
+        self.media_base_url
+            .as_deref()
+            .unwrap_or_else(|| self.jellyfin.base_url())
     }
 
     /// Resolves TMDB/Seerr fallback backdrops for Jellyfin items that lack a
@@ -167,7 +185,7 @@ impl CatalogEngine {
         }
     }
 
-    async fn snapshot(&self, jf_token: Option<&str>) -> LibrarySnapshot {
+    async fn snapshot(&self, jf_token: Option<&str>) -> CoreResult<LibrarySnapshot> {
         let mut snap = LibrarySnapshot {
             jf_movies: Vec::new(),
             jf_movies_by_tmdb: HashMap::new(),
@@ -186,24 +204,32 @@ impl CatalogEngine {
                 self.jellyfin.list_movies(tok),
                 self.jellyfin.list_series(tok),
             );
-            if let Ok(list) = movies {
-                for m in list {
-                    if let Some(tmdb) = m.tmdb_id {
-                        snap.jf_movies_by_tmdb.insert(tmdb, m.clone());
+            match movies {
+                Ok(list) => {
+                    for m in list {
+                        if let Some(tmdb) = m.tmdb_id {
+                            snap.jf_movies_by_tmdb.insert(tmdb, m.clone());
+                        }
+                        snap.jf_movies.push(m);
                     }
-                    snap.jf_movies.push(m);
                 }
+                Err(err @ CoreError::Unauthorized(_)) => return Err(err),
+                Err(_) => {}
             }
-            if let Ok(list) = series {
-                for s in list {
-                    snap.jf_series_by_id.insert(s.id.clone(), s.clone());
-                    if let Some(tmdb) = s.tmdb_id {
-                        snap.jf_series_by_tmdb.insert(tmdb, s.clone());
-                    }
-                    if let Some(tvdb) = s.tvdb_id {
-                        snap.jf_series_by_tvdb.insert(tvdb, s);
+            match series {
+                Ok(list) => {
+                    for s in list {
+                        snap.jf_series_by_id.insert(s.id.clone(), s.clone());
+                        if let Some(tmdb) = s.tmdb_id {
+                            snap.jf_series_by_tmdb.insert(tmdb, s.clone());
+                        }
+                        if let Some(tvdb) = s.tvdb_id {
+                            snap.jf_series_by_tvdb.insert(tvdb, s);
+                        }
                     }
                 }
+                Err(err @ CoreError::Unauthorized(_)) => return Err(err),
+                Err(_) => {}
             }
         }
 
@@ -271,7 +297,7 @@ impl CatalogEngine {
             }
         }
 
-        snap
+        Ok(snap)
     }
 
     pub async fn home(
@@ -286,6 +312,7 @@ impl CatalogEngine {
             self.tmdb.popular_movies(),
             self.tmdb.popular_tv(),
         );
+        let snap = snap?;
 
         let mut rows = Vec::new();
 
@@ -295,8 +322,8 @@ impl CatalogEngine {
                 self.jellyfin.resume_items(uid, tok),
                 self.jellyfin.next_up_items(uid, tok),
             );
-            if let Ok(items) = resume {
-                if !items.is_empty() {
+            match resume {
+                Ok(items) if !items.is_empty() => {
                     rows.push(CatalogRow {
                         id: "continue_watching".to_string(),
                         title: "Continue Watching".to_string(),
@@ -305,16 +332,19 @@ impl CatalogEngine {
                             .map(|item| {
                                 jellyfin_item_to_catalog_item(
                                     &item,
-                                    self.jellyfin.base_url(),
+                                    self.media_base_url(),
                                     Some(&snap),
                                 )
                             })
                             .collect(),
                     });
                 }
+                Ok(_) => {}
+                Err(err @ CoreError::Unauthorized(_)) => return Err(err),
+                Err(_) => {}
             }
-            if let Ok(items) = next_up {
-                if !items.is_empty() {
+            match next_up {
+                Ok(items) if !items.is_empty() => {
                     rows.push(CatalogRow {
                         id: "next_up".to_string(),
                         title: "Next Up".to_string(),
@@ -323,13 +353,16 @@ impl CatalogEngine {
                             .map(|item| {
                                 jellyfin_item_to_catalog_item(
                                     &item,
-                                    self.jellyfin.base_url(),
+                                    self.media_base_url(),
                                     Some(&snap),
                                 )
                             })
                             .collect(),
                     });
                 }
+                Ok(_) => {}
+                Err(err @ CoreError::Unauthorized(_)) => return Err(err),
+                Err(_) => {}
             }
         }
 
@@ -338,14 +371,14 @@ impl CatalogEngine {
         for m in &snap.jf_movies {
             library_items.push(jellyfin_item_to_catalog_item(
                 m,
-                self.jellyfin.base_url(),
+                self.media_base_url(),
                 Some(&snap),
             ));
         }
         for s in snap.jf_series_by_id.values() {
             library_items.push(jellyfin_item_to_catalog_item(
                 s,
-                self.jellyfin.base_url(),
+                self.media_base_url(),
                 Some(&snap),
             ));
         }
@@ -447,6 +480,7 @@ impl CatalogEngine {
         }
         let (snap, tmdb_results) =
             tokio::join!(self.snapshot(jf_token), self.tmdb.search_multi(trimmed));
+        let snap = snap?;
         let tmdb_results = tmdb_results?;
 
         let mut results = Vec::with_capacity(tmdb_results.len());
@@ -479,6 +513,7 @@ impl CatalogEngine {
         jf_token: Option<&str>,
     ) -> CoreResult<MovieDetailResponse> {
         let (detail, snap) = tokio::join!(self.tmdb.movie_detail(tmdb_id), self.snapshot(jf_token));
+        let snap = snap?;
         let detail = detail?;
 
         let (availability, jellyfin_id, resume_ticks, runtime_ticks, download) =
@@ -524,6 +559,7 @@ impl CatalogEngine {
         jf_token: Option<&str>,
     ) -> CoreResult<TvDetailResponse> {
         let (detail, snap) = tokio::join!(self.tmdb.tv_detail(tmdb_id), self.snapshot(jf_token));
+        let snap = snap?;
         let detail = detail?;
 
         let tvdb_id = match detail.tvdb_id {
@@ -537,11 +573,17 @@ impl CatalogEngine {
             .or_else(|| tvdb_id.and_then(|tvdb| snap.jf_series_by_tvdb.get(&tvdb)));
 
         let jf_episodes: Vec<JellyfinLibraryItem> = match (jf_series, jf_token) {
-            (Some(series), Some(tok)) => self
-                .jellyfin
-                .list_series_episodes(&series.id, user_id, tok)
-                .await
-                .unwrap_or_default(),
+            (Some(series), Some(tok)) => {
+                match self
+                    .jellyfin
+                    .list_series_episodes(&series.id, user_id, tok)
+                    .await
+                {
+                    Ok(eps) => eps,
+                    Err(err @ CoreError::Unauthorized(_)) => return Err(err),
+                    Err(_) => Vec::new(),
+                }
+            }
             _ => Vec::new(),
         };
 
@@ -2389,5 +2431,87 @@ mod tests {
             Some("https://image.tmdb.org/t/p/w1280/classic-backdrop.jpg")
         );
         assert_eq!(tmdb.movie_detail_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn revoked_jellyfin_token_returns_unauthorized_instead_of_fake_importing() {
+        struct RevokedJf;
+        #[async_trait]
+        impl JellyfinClient for RevokedJf {
+            fn base_url(&self) -> &str {
+                "http://127.0.0.1:8096"
+            }
+            async fn authenticate_by_name(&self, _: &str, _: &str) -> CoreResult<JellyfinAuthSession> {
+                unreachable!()
+            }
+            async fn resume_items(&self, _: &str, _: &str) -> CoreResult<Vec<JellyfinLibraryItem>> {
+                Err(CoreError::Unauthorized("Jellyfin token rejected".into()))
+            }
+            async fn next_up_items(&self, _: &str, _: &str) -> CoreResult<Vec<JellyfinLibraryItem>> {
+                Err(CoreError::Unauthorized("Jellyfin token rejected".into()))
+            }
+            async fn list_movies(&self, _: &str) -> CoreResult<Vec<JellyfinLibraryItem>> {
+                Err(CoreError::Unauthorized("Jellyfin token rejected".into()))
+            }
+            async fn list_series(&self, _: &str) -> CoreResult<Vec<JellyfinLibraryItem>> {
+                Err(CoreError::Unauthorized("Jellyfin token rejected".into()))
+            }
+            async fn list_series_episodes(
+                &self,
+                _: &str,
+                _: Option<&str>,
+                _: &str,
+            ) -> CoreResult<Vec<JellyfinLibraryItem>> {
+                Err(CoreError::Unauthorized("Jellyfin token rejected".into()))
+            }
+            async fn get_item_detail(
+                &self,
+                _: &str,
+                _: Option<&str>,
+                _: &str,
+            ) -> CoreResult<JellyfinItemDetail> {
+                unreachable!()
+            }
+            async fn get_media_segments(&self, _: &str, _: &str) -> CoreResult<Vec<MediaSegment>> {
+                Ok(vec![])
+            }
+            async fn report_playback(&self, _: &str, _: &JellyfinPlaybackReport) -> CoreResult<()> {
+                Ok(())
+            }
+            async fn trigger_library_refresh_safe(&self, _: &str) -> CoreResult<bool> {
+                Ok(true)
+            }
+        }
+
+        let radarr = Arc::new(FakeRadarr {
+            movies: vec![RadarrMovie {
+                id: 1,
+                tmdb_id: 969681,
+                title: "Spider-Man: Brand New Day".into(),
+                year: Some(2026),
+                poster_url: None,
+                has_file: true,
+                monitored: true,
+                is_available: true,
+                status: "released".into(),
+            }],
+            ..Default::default()
+        });
+        let engine = CatalogEngine::new(
+            Arc::new(FakeTmdb),
+            Arc::new(RevokedJf),
+            Some(radarr),
+            None,
+            None,
+        );
+
+        assert!(matches!(
+            engine.movie_detail(969681, Some("dead-tok")).await,
+            Err(CoreError::Unauthorized(_))
+        ));
+        assert!(matches!(
+            engine.home(Some("u1"), Some("dead-tok")).await,
+            Err(CoreError::Unauthorized(_))
+        ));
     }
 }

@@ -12,6 +12,7 @@ path = "src/main.rs"
 assemblrr-core = { workspace = true }
 assemblrr-protocol = { workspace = true }
 axum = { workspace = true }
+base64 = { workspace = true }
 clap = { workspace = true }
 crossterm = { workspace = true }
 dirs = { workspace = true }

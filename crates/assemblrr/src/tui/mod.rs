@@ -4,9 +4,12 @@ pub mod form;
 pub mod theme;
 pub mod ui;
 
-use std::io::{self, IsTerminal, Stdout};
+use std::io::{self, IsTerminal, Stdout, Write};
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::time::Duration;
+
+use base64::Engine as _;
 
 use crossterm::event::{Event, EventStream, KeyEventKind};
 use crossterm::execute;
@@ -98,6 +101,10 @@ pub async fn run_tui(
     let mut ticker = tokio::time::interval(Duration::from_millis(120));
 
     loop {
+        if let Some(text) = app.pending_clipboard.take() {
+            copy_to_clipboard(&text, guard.terminal.backend_mut());
+        }
+
         guard
             .terminal
             .draw(|f| ui::draw(f, &app))
@@ -132,4 +139,68 @@ pub async fn run_tui(
 
     ws_handle.abort();
     Ok(())
+}
+
+/// Copies `text` to the clipboard using OSC 52 (which works across SSH in modern
+/// terminals) plus a best-effort local system clipboard command when not over SSH.
+fn copy_to_clipboard(text: &str, backend: &mut CrosstermBackend<Stdout>) {
+    let encoded = base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
+    let seq = if std::env::var_os("TMUX").is_some() {
+        format!("\x1bPtmux;\x1b\x1b]52;c;{encoded}\x07\x1b\\")
+    } else {
+        format!("\x1b]52;c;{encoded}\x07")
+    };
+    let _ = backend.write_all(seq.as_bytes());
+    let _ = backend.flush();
+
+    if std::env::var_os("SSH_CONNECTION").is_some() || std::env::var_os("SSH_TTY").is_some() {
+        return;
+    }
+
+    let owned = text.to_string();
+    tokio::spawn(async move {
+        let candidates: &[(&str, &[&str])] = {
+            #[cfg(target_os = "macos")]
+            {
+                &[("pbcopy", &[])]
+            }
+            #[cfg(target_os = "windows")]
+            {
+                &[("clip", &[])]
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+            {
+                if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+                    &[
+                        ("wl-copy", &[]),
+                        ("xclip", &["-selection", "clipboard"]),
+                        ("xsel", &["--clipboard", "--input"]),
+                    ]
+                } else {
+                    &[
+                        ("xclip", &["-selection", "clipboard"]),
+                        ("xsel", &["--clipboard", "--input"]),
+                        ("wl-copy", &[]),
+                    ]
+                }
+            }
+        };
+
+        for (prog, args) in candidates {
+            let mut cmd = tokio::process::Command::new(prog);
+            cmd.args(*args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            if let Ok(mut child) = cmd.spawn() {
+                if let Some(mut stdin) = child.stdin.take() {
+                    let _ = tokio::io::AsyncWriteExt::write_all(&mut stdin, owned.as_bytes()).await;
+                    let _ = tokio::io::AsyncWriteExt::shutdown(&mut stdin).await;
+                }
+                if child.wait().await.is_ok_and(|s| s.success()) {
+                    break;
+                }
+            }
+        }
+    });
 }

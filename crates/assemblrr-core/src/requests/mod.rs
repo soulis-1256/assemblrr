@@ -532,6 +532,7 @@ impl RequestEngine {
                 request_id: format!("movie:{tmdb_id}"),
                 media_type: MediaType::Movie,
                 tmdb_id,
+                title: Some(m.title.clone()),
                 status: if m.has_file { "available" } else { "requested" }.to_string(),
                 message: format!("'{}' is already tracked in Radarr", m.title),
             });
@@ -560,6 +561,7 @@ impl RequestEngine {
             request_id: format!("movie:{}", added.tmdb_id),
             media_type: MediaType::Movie,
             tmdb_id: added.tmdb_id,
+            title: Some(added.title.clone()),
             status: "requested".to_string(),
             message: format!("Requested '{}' in Radarr", added.title),
         })
@@ -674,6 +676,7 @@ impl RequestEngine {
                 request_id: format!("tv:{tmdb_id}"),
                 media_type: MediaType::Tv,
                 tmdb_id,
+                title: Some(series_title.clone()),
                 status: "requested".to_string(),
                 message: format!("Requested {label} of '{series_title}' in Sonarr"),
             });
@@ -697,6 +700,7 @@ impl RequestEngine {
                 request_id: format!("tv:{tmdb_id}"),
                 media_type: MediaType::Tv,
                 tmdb_id,
+                title: Some(series.title.clone()),
                 status: "requested".to_string(),
                 message: format!(
                     "Monitoring {} season(s) of '{}' in Sonarr",
@@ -738,6 +742,7 @@ impl RequestEngine {
             request_id: format!("tv:{tmdb_id}"),
             media_type: MediaType::Tv,
             tmdb_id,
+            title: Some(added.title.clone()),
             status: "requested".to_string(),
             message: format!("Requested '{}' in Sonarr", added.title),
         })

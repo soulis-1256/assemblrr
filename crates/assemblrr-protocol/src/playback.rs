@@ -55,6 +55,8 @@ pub struct PlaybackInfoResponse {
     pub title: String,
     pub subtitle: Option<String>,
     pub stream_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hls_stream_url: Option<String>,
     pub jellyfin_auth_header: String,
     pub position_ticks: u64,
     pub runtime_ticks: u64,
@@ -84,6 +86,8 @@ pub struct PlaybackProgressRequest {
     pub play_session_id: Option<String>,
     pub audio_stream_index: Option<i32>,
     pub subtitle_stream_index: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub play_method: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

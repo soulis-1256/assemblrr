@@ -2,6 +2,7 @@ mod cli;
 mod daemon;
 mod tui;
 
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 
 use assemblrr_core::config::{Config, DEFAULT_DAEMON_PORT};
@@ -15,7 +16,11 @@ use tracing_subscriber::EnvFilter;
     about = "User-level personal media stack daemon, CLI, and terminal UI"
 )]
 struct Cli {
-    /// Port for the local loopback daemon API (127.0.0.1:<port>)
+    /// Address for the daemon HTTP + WebSocket API (default 0.0.0.0; admin routes stay loopback-only)
+    #[arg(long, global = true, env = "ASSEMBLRR_BIND", default_value_t = IpAddr::V4(Ipv4Addr::UNSPECIFIED))]
+    bind: IpAddr,
+
+    /// Port for the daemon HTTP + WebSocket API
     #[arg(long, global = true, env = "ASSEMBLRR_PORT", default_value_t = DEFAULT_DAEMON_PORT, value_parser = clap::value_parser!(u16).range(1..))]
     port: u16,
 
@@ -38,7 +43,7 @@ enum Commands {
     Tui,
     /// Open the interactive guided setup wizard in the terminal UI
     Setup,
-    /// Run or manage the user-level HTTP + WebSocket daemon on 127.0.0.1
+    /// Run or manage the user-level HTTP + WebSocket daemon
     Daemon {
         #[command(subcommand)]
         action: Option<DaemonCommand>,
@@ -102,8 +107,12 @@ async fn main() {
         }
         Some(Commands::Setup) => tui::run_tui(cli.port, &config_path, &state_dir, true).await,
         Some(Commands::Daemon { action }) => match action.unwrap_or(DaemonCommand::Run) {
-            DaemonCommand::Run => daemon::run_daemon(cli.port, config_path, state_dir).await,
-            DaemonCommand::Start => cli::cmd_daemon_start(cli.port, &config_path, &state_dir).await,
+            DaemonCommand::Run => {
+                daemon::run_daemon(cli.bind, cli.port, config_path, state_dir).await
+            }
+            DaemonCommand::Start => {
+                cli::cmd_daemon_start(cli.bind, cli.port, &config_path, &state_dir).await
+            }
             DaemonCommand::Stop => cli::cmd_daemon_stop(cli.port, &state_dir).await,
             DaemonCommand::Status => cli::cmd_daemon_status(cli.port, &state_dir).await,
             DaemonCommand::Install => cli::cmd_daemon_install(cli.port, &state_dir).await,

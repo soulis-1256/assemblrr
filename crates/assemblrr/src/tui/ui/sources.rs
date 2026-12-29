@@ -16,7 +16,7 @@ pub fn draw_sources_tab(f: &mut Frame, app: &App, area: Rect) {
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(3),
-            Constraint::Min(10),
+            Constraint::Min(6),
             Constraint::Length(
                 if ready && (src.active_dirty() || app.visible_busy_label().is_some()) {
                     1
@@ -28,6 +28,9 @@ pub fn draw_sources_tab(f: &mut Frame, app: &App, area: Rect) {
         .split(area);
 
     // Sub-tab switcher bar (←/→, h/l, or Tab)
+    let bar_inner_w = usize::from(chunks[0].width.saturating_sub(2));
+    let compact_bar = bar_inner_w < 74;
+
     let idx_style = if src.kind == SourcesKind::Indexers {
         Style::default()
             .fg(theme::ACCENT_ALT)
@@ -45,53 +48,60 @@ pub fn draw_sources_tab(f: &mut Frame, app: &App, area: Rect) {
         Style::default().fg(theme::SUBTLE)
     };
 
-    let idx_label = if src.dirty_indexers {
-        " Indexers (Prowlarr) * "
-    } else {
-        " Indexers (Prowlarr) "
+    let idx_label = match (compact_bar, src.dirty_indexers) {
+        (false, true) => " Indexers (Prowlarr) * ",
+        (false, false) => " Indexers (Prowlarr) ",
+        (true, true) => " Indexers* ",
+        (true, false) => " Indexers ",
     };
-    let sub_label = if src.dirty_providers {
-        " Subtitle Providers (Bazarr) * "
-    } else {
-        " Subtitle Providers (Bazarr) "
+    let sub_label = match (compact_bar, src.dirty_providers) {
+        (false, true) => " Subtitle Providers (Bazarr) * ",
+        (false, false) => " Subtitle Providers (Bazarr) ",
+        (true, true) => " Subtitles* ",
+        (true, false) => " Subtitles ",
     };
 
     let status_badge = match src.kind {
         SourcesKind::Indexers => {
             if src.prowlarr_ready {
-                Span::styled(
-                    format!("  ● Ready ({} enabled)", src.selected_indexers.len()),
-                    Style::default().fg(theme::OK),
-                )
+                let text = if compact_bar {
+                    format!(" ● {} on", src.selected_indexers.len())
+                } else {
+                    format!("  ● Ready ({} enabled)", src.selected_indexers.len())
+                };
+                Span::styled(text, Style::default().fg(theme::OK))
             } else if app.service_state("prowlarr") == Some("starting") {
                 Span::styled(
-                    format!("  {} Starting…", theme::spinner(app.tick)),
+                    format!(" {} Starting…", theme::spinner(app.tick)),
                     Style::default().fg(theme::WARN),
                 )
             } else {
-                Span::styled("  ○ Offline", Style::default().fg(theme::ERR))
+                Span::styled(" ○ Offline", Style::default().fg(theme::ERR))
             }
         }
         SourcesKind::SubtitleProviders => {
             if src.bazarr_ready {
-                Span::styled(
-                    format!("  ● Ready ({} enabled)", src.selected_providers.len()),
-                    Style::default().fg(theme::OK),
-                )
+                let text = if compact_bar {
+                    format!(" ● {} on", src.selected_providers.len())
+                } else {
+                    format!("  ● Ready ({} enabled)", src.selected_providers.len())
+                };
+                Span::styled(text, Style::default().fg(theme::OK))
             } else if app.service_state("bazarr") == Some("starting") {
                 Span::styled(
-                    format!("  {} Starting…", theme::spinner(app.tick)),
+                    format!(" {} Starting…", theme::spinner(app.tick)),
                     Style::default().fg(theme::WARN),
                 )
             } else {
-                Span::styled("  ○ Offline", Style::default().fg(theme::ERR))
+                Span::styled(" ○ Offline", Style::default().fg(theme::ERR))
             }
         }
     };
 
+    let sep = if compact_bar { "│" } else { " │ " };
     let mode_bar = Paragraph::new(Line::from(vec![
         Span::styled(idx_label, idx_style),
-        Span::styled(" │ ", Style::default().fg(theme::MUTED)),
+        Span::styled(sep, Style::default().fg(theme::MUTED)),
         Span::styled(sub_label, sub_style),
         status_badge,
     ]))
@@ -157,22 +167,39 @@ pub fn draw_sources_tab(f: &mut Frame, app: &App, area: Rect) {
 
     let body = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(3), Constraint::Min(6)])
+        .constraints([Constraint::Length(3), Constraint::Min(4)])
         .split(chunks[1]);
 
     // Search input bar (only shown when backing service is ready)
+    let search_inner_w = usize::from(body[0].width.saturating_sub(2));
     let q = src.active_query();
     let search_title = if src.searching {
-        "Search (Enter to search, Esc to cancel)"
-    } else {
+        if search_inner_w >= 44 {
+            "Search (Enter to search, Esc to cancel)"
+        } else {
+            "Search (Enter / Esc)"
+        }
+    } else if search_inner_w >= 44 {
         "Search (press '/' to search full catalog)"
+    } else {
+        "Search ('/' to search)"
     };
     let search_text = if src.searching {
-        format!(" / {}", q.render_with_cursor(false))
+        format!(
+            " / {}",
+            q.render_with_cursor_window(false, search_inner_w.saturating_sub(4))
+        )
     } else if q.value.is_empty() {
-        " Showing configured sources — press '/' to search and add more".to_string()
+        if search_inner_w >= 62 {
+            " Showing configured sources — press '/' to search and add more".to_string()
+        } else {
+            " Configured sources — press '/' to search".to_string()
+        }
     } else {
-        format!(" Filter: {}  (press '/' to edit, 'c' to clear)", q.value)
+        theme::truncate_str(
+            &format!(" Filter: {}  ('/' edit, 'c' clear)", q.value),
+            search_inner_w,
+        )
     };
     let search_bar = Paragraph::new(search_text)
         .style(Style::default().fg(if src.searching {
@@ -182,6 +209,8 @@ pub fn draw_sources_tab(f: &mut Frame, app: &App, area: Rect) {
         }))
         .block(theme::panel(search_title, src.searching));
     f.render_widget(search_bar, body[0]);
+
+    let tbl_inner_w = usize::from(body[1].width.saturating_sub(2));
 
     // Catalog table or clean empty state
     match src.kind {
@@ -202,6 +231,46 @@ pub fn draw_sources_tab(f: &mut Frame, app: &App, area: Rect) {
                     .wrap(Wrap { trim: true });
                 f.render_widget(empty, body[1]);
             } else {
+                let wide = tbl_inner_w >= 66;
+                let medium = tbl_inner_w >= 46;
+                let (header, widths, name_w): (Row, Vec<Constraint>, usize) = if wide {
+                    let nw = tbl_inner_w.saturating_sub(5 + 10 + 10 + 10 + 4).max(16);
+                    (
+                        Row::new(vec![" Use", "Indexer", "Protocol", "Privacy", "Status"]),
+                        vec![
+                            Constraint::Length(5),
+                            Constraint::Min(16),
+                            Constraint::Length(10),
+                            Constraint::Length(10),
+                            Constraint::Length(10),
+                        ],
+                        nw,
+                    )
+                } else if medium {
+                    let nw = tbl_inner_w.saturating_sub(5 + 8 + 10 + 3).max(14);
+                    (
+                        Row::new(vec![" Use", "Indexer", "Proto", "Status"]),
+                        vec![
+                            Constraint::Length(5),
+                            Constraint::Min(14),
+                            Constraint::Length(8),
+                            Constraint::Length(10),
+                        ],
+                        nw,
+                    )
+                } else {
+                    let nw = tbl_inner_w.saturating_sub(5 + 10 + 2).max(12);
+                    (
+                        Row::new(vec![" Use", "Indexer", "Status"]),
+                        vec![
+                            Constraint::Length(5),
+                            Constraint::Min(12),
+                            Constraint::Length(10),
+                        ],
+                        nw,
+                    )
+                };
+
                 let rows: Vec<Row> = src
                     .indexers
                     .iter()
@@ -220,53 +289,64 @@ pub fn draw_sources_tab(f: &mut Frame, app: &App, area: Rect) {
                         } else {
                             "Available"
                         };
-                        Row::new(vec![
-                            Span::styled(
-                                format!(" {box_str}"),
-                                Style::default().fg(if checked { theme::OK } else { theme::MUTED }),
-                            ),
-                            Span::styled(entry.name.clone(), Style::default().fg(theme::TEXT)),
-                            Span::styled(
-                                entry.protocol.clone(),
-                                Style::default().fg(theme::ACCENT),
-                            ),
-                            Span::styled(
-                                entry.privacy.clone(),
-                                Style::default().fg(theme::SUBTLE),
-                            ),
-                            Span::styled(
-                                state_str,
-                                Style::default().fg(if entry.configured {
-                                    theme::OK
-                                } else {
-                                    theme::MUTED
-                                }),
-                            ),
-                        ])
+                        let use_cell = Span::styled(
+                            format!(" {box_str}"),
+                            Style::default().fg(if checked { theme::OK } else { theme::MUTED }),
+                        );
+                        let name_cell = Span::styled(
+                            theme::truncate_str(&entry.name, name_w),
+                            Style::default().fg(theme::TEXT),
+                        );
+                        let status_cell = Span::styled(
+                            state_str,
+                            Style::default().fg(if entry.configured {
+                                theme::OK
+                            } else {
+                                theme::MUTED
+                            }),
+                        );
+                        if wide {
+                            Row::new(vec![
+                                use_cell,
+                                name_cell,
+                                Span::styled(
+                                    theme::truncate_str(&entry.protocol, 10),
+                                    Style::default().fg(theme::ACCENT),
+                                ),
+                                Span::styled(
+                                    theme::truncate_str(&entry.privacy, 10),
+                                    Style::default().fg(theme::SUBTLE),
+                                ),
+                                status_cell,
+                            ])
+                        } else if medium {
+                            Row::new(vec![
+                                use_cell,
+                                name_cell,
+                                Span::styled(
+                                    theme::truncate_str(&entry.protocol, 8),
+                                    Style::default().fg(theme::ACCENT),
+                                ),
+                                status_cell,
+                            ])
+                        } else {
+                            Row::new(vec![use_cell, name_cell, status_cell])
+                        }
                     })
                     .collect();
 
                 let mut state = TableState::default();
                 state.select(Some(src.indexers_cursor.min(src.indexers.len() - 1)));
-                let table = Table::new(
-                    rows,
-                    [
-                        Constraint::Length(6),
-                        Constraint::Min(24),
-                        Constraint::Length(12),
-                        Constraint::Length(12),
-                        Constraint::Length(12),
-                    ],
-                )
-                .header(
-                    Row::new(vec![" Use", "Indexer", "Protocol", "Privacy", "Status"]).style(
-                        Style::default()
-                            .fg(theme::ACCENT)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                )
-                .row_highlight_style(theme::highlight_style())
-                .block(theme::panel("Indexers", !src.searching));
+                let table = Table::new(rows, widths)
+                    .header(
+                        header.style(
+                            Style::default()
+                                .fg(theme::ACCENT)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                    )
+                    .row_highlight_style(theme::highlight_style())
+                    .block(theme::panel("Indexers", !src.searching));
                 f.render_stateful_widget(table, body[1], &mut state);
             }
         }
@@ -287,6 +367,7 @@ pub fn draw_sources_tab(f: &mut Frame, app: &App, area: Rect) {
                     .wrap(Wrap { trim: true });
                 f.render_widget(empty, body[1]);
             } else {
+                let name_w = tbl_inner_w.saturating_sub(5 + 11 + 2).max(12);
                 let rows: Vec<Row> = src
                     .providers
                     .iter()
@@ -301,7 +382,10 @@ pub fn draw_sources_tab(f: &mut Frame, app: &App, area: Rect) {
                                 format!(" {box_str}"),
                                 Style::default().fg(if checked { theme::OK } else { theme::MUTED }),
                             ),
-                            Span::styled(entry.name.clone(), Style::default().fg(theme::TEXT)),
+                            Span::styled(
+                                theme::truncate_str(&entry.name, name_w),
+                                Style::default().fg(theme::TEXT),
+                            ),
                             Span::styled(
                                 if entry.enabled {
                                     "Enabled"
@@ -323,9 +407,9 @@ pub fn draw_sources_tab(f: &mut Frame, app: &App, area: Rect) {
                 let table = Table::new(
                     rows,
                     [
-                        Constraint::Length(6),
-                        Constraint::Min(28),
-                        Constraint::Length(14),
+                        Constraint::Length(5),
+                        Constraint::Min(12),
+                        Constraint::Length(11),
                     ],
                 )
                 .header(
